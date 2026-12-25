@@ -5,6 +5,7 @@ behavioral rules, tone, and self-awareness live from chat without restarting the
 """
 
 import os
+import re
 import json
 import time
 import base64
@@ -24,6 +25,27 @@ DEFAULT_CAPABILITIES = (
     "5. Dynamic Hinglish Personality & 130+ Meme Engine: Actively prevents repetitive phrases ('Haan bhai', 'Bolo kya scene hai') by rotating across 130+ Bollywood, gaming, and Desi pop-culture memes with fresh openers.\n"
     "6. Full Discord Server Control & Cloud Memory: Administrator moderation rights, rule memory, and GitHub auto-sync."
 )
+
+def _normalize_instruction(text: str) -> str:
+    """Strip audit prefixes and markdown to detect duplicate/obsolete instructions."""
+    clean = (text or "").strip()
+    clean = re.sub(r'^[\*\s`#\-•]+|[\*\s`]+$', '', clean)
+    clean = re.sub(r'^\[(?:Self|Daily)-Audit\s*#?\d*\]\s*', '', clean, flags=re.IGNORECASE)
+    clean = re.sub(r'\s+', ' ', clean).strip()
+    return clean
+
+
+def _is_garbage_or_obsolete(text: str) -> bool:
+    """Reject broken markdown tokens like '**' and obsolete Minecraft ADMIN_INTENT rules."""
+    cleaned = _normalize_instruction(text)
+    if len(cleaned) < 12:
+        return True
+    low = cleaned.lower()
+    obsolete_markers = ["admin_intent", "alphanumeric ign", "dot-prefix", "bedrock ign", "hexacraft"]
+    if any(m in low for m in obsolete_markers):
+        return True
+    return False
+
 
 class PromptManager:
     def __init__(self, file_path: str = None, repo: str = None, token: str = None):
@@ -57,6 +79,7 @@ class PromptManager:
                         logger.info(f"Loaded {len(self.custom_instructions)} dynamic prompt instructions from local file.")
                 except Exception as e:
                     logger.warning(f"Error reading local personality file: {e}")
+            self._sanitize_and_dedupe_unlocked()
 
         self._fetch_remote()
 
@@ -79,6 +102,8 @@ class PromptManager:
                         self.custom_instructions = data.get("custom_instructions", self.custom_instructions)
                         self.active_tone = data.get("active_tone", self.active_tone)
                         logger.info("Synced dynamic personality and prompt instructions from GitHub.")
+                        if self._sanitize_and_dedupe_unlocked():
+                            self._push_remote("chore: sanitize and deduplicate Tillu personality instructions")
                         self._save_local_unlocked()
         except Exception as e:
             logger.warning(f"Failed to fetch personality from GitHub: {e}")
@@ -143,16 +168,74 @@ class PromptManager:
 
         threading.Thread(target=_task, daemon=True).start()
 
-    def add_instruction(self, instruction: str, author: str = "Admin") -> None:
-        """Add a dynamic behavioral/personality instruction live and commit to GitHub."""
+    def _sanitize_and_dedupe_unlocked(self) -> bool:
+        """Remove broken/obsolete/duplicate instructions and cap auto-learned audit items."""
+        changed = False
+        seen = set()
+        kept_manual = []
+        kept_audit = []
+        for item in self.custom_instructions:
+            raw = item.get("instruction", "")
+            if _is_garbage_or_obsolete(raw):
+                changed = True
+                continue
+            norm = _normalize_instruction(raw)
+            norm_key = re.sub(r'[^a-z0-9]', '', norm.lower())
+            if not norm_key or norm_key in seen:
+                changed = True
+                continue
+            seen.add(norm_key)
+            clean_item = dict(item)
+            clean_item["instruction"] = norm
+            if norm != raw.strip():
+                changed = True
+            if "audit" in str(item.get("author", "")).lower():
+                kept_audit.append(clean_item)
+            else:
+                kept_manual.append(clean_item)
+        if len(kept_audit) > 8:
+            kept_audit = kept_audit[-8:]
+            changed = True
+        self.custom_instructions = kept_manual + kept_audit
+        if changed:
+            self._save_local_unlocked()
+        return changed
+
+    def has_similar_instruction(self, candidate: str) -> bool:
+        """Check if candidate instruction already exists in custom_instructions."""
+        norm = _normalize_instruction(candidate)
+        cand_key = re.sub(r'[^a-z0-9]', '', norm.lower())
+        cand_words = set(re.findall(r'[a-z0-9]{3,}', norm.lower()))
+        if not cand_key:
+            return True
+        with self.lock:
+            for item in self.custom_instructions:
+                ex = _normalize_instruction(item.get("instruction", ""))
+                ex_key = re.sub(r'[^a-z0-9]', '', ex.lower())
+                if cand_key == ex_key or (cand_key in ex_key and len(cand_key) > 15):
+                    return True
+                ex_words = set(re.findall(r'[a-z0-9]{3,}', ex.lower()))
+                if len(cand_words) >= 5 and len(ex_words) >= 5:
+                    overlap = len(cand_words & ex_words) / max(1, len(cand_words | ex_words))
+                    if overlap >= 0.55:
+                        return True
+        return False
+
+    def add_instruction(self, instruction: str, author: str = "Admin") -> bool:
+        """Add a dynamic behavioral/personality instruction live (deduplicated & sanitized)."""
+        norm = _normalize_instruction(instruction)
+        if _is_garbage_or_obsolete(norm) or self.has_similar_instruction(norm):
+            logger.info(f"Skipped duplicate/invalid instruction from {author}: {instruction[:60]}")
+            return False
         with self.lock:
             self.custom_instructions.append({
-                "instruction": instruction.strip(),
+                "instruction": norm,
                 "author": author,
                 "added_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
             })
-            self._save_local_unlocked()
+            self._sanitize_and_dedupe_unlocked()
             self._push_remote(f"feat: Update Tillu dynamic prompt personality by {author}")
+            return True
 
     def set_tone(self, new_tone: str, author: str = "Admin") -> None:
         """Set a new active personality tone."""

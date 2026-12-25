@@ -2237,13 +2237,20 @@ async def slash_audit(interaction: discord.Interaction):
         except Exception:
             pass
 
-    def _llm_reflect(prompt_text):
-        return query_gemini(prompt_text, "TilluAuditor", is_admin=True, is_owner_user=True)
+    def _run_technical_audit_llm(prompt_text):
+        return _call_llm_backends(
+            prompt_text,
+            "You are Tillu's technical diagnostics engine. Output clean JSON only with health_summary and improvement_rule.",
+            temperature=0.25,
+        ) or ""
 
     res = await reflection_engine.execute_audit_cycle(
         prompt_mgr=prompt_mgr,
         rule_mgr=rule_mgr,
-        llm_reflection_fn=_llm_reflect
+        llm_reflection_fn=_run_technical_audit_llm,
+        guild=interaction.guild,
+        player_analytics=player_analytics,
+        bot_orchestrator=bot_orch,
     )
     embed = discord.Embed(
         title=f"🧠 Tillu Self-Audit Report #{reflection_engine.audit_counter}",
@@ -2587,13 +2594,20 @@ async def cmd_audit(ctx):
         return await ctx.send("🚫 Sirf Server Owner aur Moderators hi self-audit trigger kar sakte hain!")
 
     msg = await ctx.send("🔍 **Tillu Self-Audit Initiated...** Analyzing recent tasks and error patterns...")
-    def _llm_reflect(prompt_text):
-        return query_gemini(prompt_text, "TilluAuditor", is_admin=True, is_owner_user=True)
+    def _run_technical_audit_llm(prompt_text):
+        return _call_llm_backends(
+            prompt_text,
+            "You are Tillu's technical diagnostics engine. Output clean JSON only with health_summary and improvement_rule.",
+            temperature=0.25,
+        ) or ""
 
     res = await reflection_engine.execute_audit_cycle(
         prompt_mgr=prompt_mgr,
         rule_mgr=rule_mgr,
-        llm_reflection_fn=_llm_reflect
+        llm_reflection_fn=_run_technical_audit_llm,
+        guild=ctx.guild,
+        player_analytics=player_analytics,
+        bot_orchestrator=bot_orch,
     )
     embed = discord.Embed(
         title=f"🧠 Tillu Self-Audit Report #{reflection_engine.audit_counter}",
@@ -3425,13 +3439,20 @@ async def on_message(message: discord.Message):
         or content_lower in ["!audit", "tillu audit", "!selfaudit"]
     ):
         msg = await message.channel.send("🔍 **Tillu Self-Audit Initiated...** Analyzing recent tasks and error patterns...")
-        def _llm_reflect(prompt_text):
-            return query_gemini(prompt_text, "TilluAuditor", is_admin=True, is_owner_user=True)
+        def _run_technical_audit_llm(prompt_text):
+            return _call_llm_backends(
+                prompt_text,
+                "You are Tillu's technical diagnostics engine. Output clean JSON only with health_summary and improvement_rule.",
+                temperature=0.25,
+            ) or ""
 
         res = await reflection_engine.execute_audit_cycle(
             prompt_mgr=prompt_mgr,
             rule_mgr=rule_mgr,
-            llm_reflection_fn=_llm_reflect
+            llm_reflection_fn=_run_technical_audit_llm,
+            guild=message.guild,
+            player_analytics=player_analytics,
+            bot_orchestrator=bot_orch,
         )
         embed = discord.Embed(
             title=f"🧠 Tillu Self-Audit Report #{reflection_engine.audit_counter}",
@@ -3774,36 +3795,50 @@ async def scheduled_voice_xp_loop():
         except Exception as ex:
             logging.debug(f"[AutoVoiceXPSync] {ex}")
 
-# ── 5x DAILY AUTONOMOUS SELF-REFLECTION LOOP (Every 4.8 Hours) ───────────────
-@tasks.loop(hours=4.8)
+# ── AUTONOMOUS SELF-REFLECTION LOOP (Every 12 Hours, Only Audits New Activity) ─
+@tasks.loop(hours=12)
 async def scheduled_self_reflection_loop():
     try:
-        def _llm_reflect(prompt_text):
-            return query_gemini(prompt_text, "TilluAuditor", is_admin=True, is_owner_user=True)
+        def _llm_audit_reflect(prompt_text):
+            return _call_llm_backends(
+                prompt_text,
+                "You are Tillu's technical diagnostics engine. Output clean JSON only with health_summary and improvement_rule.",
+                temperature=0.25,
+            ) or ""
 
+        primary_g = bot.get_guild(PRIMARY_GUILD_ID) or (bot.guilds[0] if bot.guilds else None)
         res = await reflection_engine.execute_audit_cycle(
             prompt_mgr=prompt_mgr,
             rule_mgr=rule_mgr,
-            llm_reflection_fn=_llm_reflect
+            llm_reflection_fn=_llm_audit_reflect,
+            guild=primary_g,
+            player_analytics=player_analytics,
+            bot_orchestrator=bot_orch,
+            skip_if_idle=True,
         )
-        logging.info(f"[Scheduled Self-Reflection 5x/Day] Cycle #{reflection_engine.audit_counter}: {res.get('success_rate', 100.0)}% success")
-        for g in bot.guilds:
-            try:
-                up_ch = await get_or_create_update_channel(g)
-                if up_ch and res.get("auto_learned_improvement"):
-                    embed = discord.Embed(
-                        title=f"🧠 Tillu Autonomous 5x Daily Self-Audit Report #{reflection_engine.audit_counter}",
-                        description=(
-                            f"**Performance:** `{res.get('success_rate', 100.0)}%` success over `{res.get('total_tasks', 0)}` tasks.\n\n"
-                            f"**Auto-Learned Self-Improvement:**\n> {res.get('auto_learned_improvement')}"
-                        ),
-                        color=0x2ECC71,
-                        timestamp=discord.utils.utcnow()
-                    )
-                    embed.set_footer(text="Autonomous Evolution Engine • 5x Daily • Synced to GitHub")
-                    await up_ch.send(embed=embed)
-            except Exception as se:
-                logging.warning(f"[Scheduled Self-Reflection Notify Error] {se}")
+        if res.get("skipped"):
+            logging.info("[Scheduled Self-Reflection] Skipped idle audit (0 new tasks).")
+            return
+        logging.info(f"[Scheduled Self-Reflection] Cycle #{reflection_engine.audit_counter}: {res.get('success_rate', 100.0)}% success")
+        if res.get("fail_count", 0) > 0 or res.get("auto_learned_improvement"):
+            for g in bot.guilds:
+                try:
+                    up_ch = await get_or_create_update_channel(g)
+                    if up_ch:
+                        embed = discord.Embed(
+                            title=f"🧠 Tillu Self-Audit Report #{reflection_engine.audit_counter}",
+                            description=(
+                                f"**Performance:** `{res.get('success_rate', 100.0)}%` success over `{res.get('total_tasks', 0)}` new tasks.\n"
+                                + (f"**Diagnosis:** {res.get('ai_reflection', '')[:600]}\n" if res.get('ai_reflection') else "")
+                                + (f"\n**Auto-Learned Improvement:**\n> {res['auto_learned_improvement']}" if res.get("auto_learned_improvement") else "")
+                            ),
+                            color=0x2ECC71 if res.get('fail_count', 0) == 0 else 0xE67E22,
+                            timestamp=discord.utils.utcnow()
+                        )
+                        embed.set_footer(text="Autonomous Evolution Engine • Deduplicated • Synced to GitHub")
+                        await up_ch.send(embed=embed)
+                except Exception as se:
+                    logging.warning(f"[Scheduled Self-Reflection Notify Error] {se}")
     except Exception as e:
         logging.error(f"[Scheduled Self-Reflection Loop Error] {e}")
 

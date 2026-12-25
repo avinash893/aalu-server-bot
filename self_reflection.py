@@ -246,16 +246,26 @@ class SelfReflectionEngine:
         guild: Optional[discord.Guild] = None,
         player_analytics=None,
         bot_orchestrator=None,
-        memory_mgr=None
+        memory_mgr=None,
+        skip_if_idle: bool = False,
     ) -> Dict[str, Any]:
         """
         Executes an audit cycle over recent tasks, server bots, and player game analytics.
-        Evaluates task performance, audits bot capabilities, updates player gaming history,
-        formulates self-improvements, and notifies staff.
+        When skip_if_idle=True, skips redundant LLM reflection and Discord spam if no new tasks arrived.
         """
-        tasks = self.telemetry.get_tasks_since(self.last_audit_time)
-        if not tasks:
-            tasks = self.telemetry.get_recent_tasks(20)
+        new_tasks = self.telemetry.get_tasks_since(self.last_audit_time)
+        if skip_if_idle and len(new_tasks) == 0:
+            return {
+                "skipped": True,
+                "reason": "no_new_tasks",
+                "total_tasks": 0,
+                "success_count": 0,
+                "fail_count": 0,
+                "success_rate": 100.0,
+                "auto_learned_improvement": "",
+            }
+
+        tasks = new_tasks if new_tasks else self.telemetry.get_recent_tasks(20)
 
         total = len(tasks)
         successes = sum(1 for t in tasks if t.get("success", True))
@@ -296,38 +306,70 @@ class SelfReflectionEngine:
 
         ai_reflection_text = ""
         learned_improvement = ""
-        if llm_reflection_fn and (error_logs or total > 0 or player_metrics):
+        should_call_llm = bool(llm_reflection_fn and (error_logs or not skip_if_idle or len(new_tasks) >= 5))
+        if should_call_llm:
             try:
                 top_g_str = ", ".join(f"{g[0]} ({g[1]} players)" for g in player_metrics.get("top_games", [])[:3])
                 ai_prompt = (
-                    f"Perform a daily self-audit on Tillu Discord bot and server data:\n"
-                    f"- Tasks: {total}, Success Rate: {rate}%\n"
+                    f"Perform a technical self-audit on Tillu Discord bot:\n"
+                    f"- New Tasks: {total}, Success Rate: {rate}%, Failures: {fails}\n"
                     f"- Intent breakdown: {system_breakdown}\n"
                     f"- Server Bots: {bot_metrics.get('online_bots', 0)}/{bot_metrics.get('total_bots', 0)} online\n"
                     f"- Community Top Games: {top_g_str or 'None recorded'}\n"
                     f"- Error samples: {error_logs[:4]}\n\n"
-                    f"1. Summarize bot and community gaming health in 1 sentence.\n"
-                    f"2. Suggest exactly 1 concrete behavioral instruction to improve robustness in 1-2 sentences."
+                    f"Return STRICT JSON only:\n"
+                    f'{{"health_summary": "<1 concise sentence>", "improvement_rule": "<ONLY if failures > 0, give 1 concrete new fix rule, else null>"}}'
                 )
-                ai_reflection_text = await asyncio.to_thread(llm_reflection_fn, ai_prompt)
-                if "instruction:" in ai_reflection_text.lower():
-                    m = re.search(r'instruction:\s*([^\n\r]+)', ai_reflection_text, re.IGNORECASE)
+                raw_out = await asyncio.to_thread(llm_reflection_fn, ai_prompt) or ""
+                json_m = re.search(r'\{[\s\S]*?\}', raw_out)
+                if json_m:
+                    try:
+                        parsed = json.loads(json_m.group(0))
+                        ai_reflection_text = str(parsed.get("health_summary", "")).strip()
+                        cand = parsed.get("improvement_rule")
+                        if cand and str(cand).strip().lower() not in ("null", "none", "n/a", ""):
+                            learned_improvement = str(cand).strip()
+                    except Exception:
+                        pass
+
+                if not ai_reflection_text:
+                    ai_reflection_text = re.sub(r'```[\s\S]*?```', '', raw_out).strip()
+
+                if not learned_improvement and fails > 0 and "instruction:" in raw_out.lower():
+                    m = re.search(r'instruction\s*:\s*\*{0,2}\s*([^\n\r]+)', raw_out, re.IGNORECASE)
                     if m:
-                        learned_improvement = m.group(1).strip()
+                        cand = m.group(1).strip()
+                        # If next line holds the actual instruction (header-only bold line), read next line
+                        if re.fullmatch(r'[\*\s`:\-]+', cand):
+                            after = raw_out[m.end():].lstrip()
+                            first_line = after.splitlines()[0].strip() if after else ""
+                            cand = first_line
+                        learned_improvement = cand
+
+                if learned_improvement:
+                    learned_improvement = re.sub(r'^[\*\s`#\-•>]+|[\*\s`]+$', '', learned_improvement)
+                    learned_improvement = re.sub(r'^\[(?:Self|Daily)-Audit\s*#?\d*\]\s*', '', learned_improvement, flags=re.IGNORECASE).strip()
+                    bad_markers = ["admin_intent", "alphanumeric ign", "dot-prefix", "hexacraft"]
+                    if len(learned_improvement) < 12 or any(bm in learned_improvement.lower() for bm in bad_markers) or fails == 0:
+                        learned_improvement = ""
             except Exception as ae:
                 logger.warning(f"Error generating AI reflection: {ae}")
 
         if not ai_reflection_text:
             ai_reflection_text = f"Audit passed with {rate}% efficiency across {total} tasks. Community gaming tracking active."
 
-        # Automatically apply learned improvement into prompt manager
+        # Automatically apply genuinely NEW learned improvement into prompt manager (never duplicates)
         if learned_improvement and prompt_mgr:
             try:
-                prompt_mgr.add_instruction(
-                    f"[Daily-Audit #{self.audit_counter + 1}] {learned_improvement}",
+                added = prompt_mgr.add_instruction(
+                    learned_improvement,
                     author="TilluSelfAudit"
                 )
-                logger.info(f"Injected self-learned improvement: {learned_improvement}")
+                if added is False:
+                    logger.info(f"Skipped duplicate/obsolete self-learned rule: {learned_improvement[:60]}")
+                    learned_improvement = ""
+                else:
+                    logger.info(f"Injected self-learned improvement: {learned_improvement}")
             except Exception as ie:
                 logger.warning(f"Could not inject prompt improvement: {ie}")
 

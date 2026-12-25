@@ -12,6 +12,8 @@ from meme_engine import MemeEngine, COMEDY_ARCHETYPES, OVERUSED_MEME_VERSES
 from bot_need_analyzer import analyze_operator_bot_need, apply_bot_blueprint_to_guild
 from context_classifier import classify_intent, TargetSystem
 from bot_orchestrator import BotOrchestrator
+from prompt_manager import PromptManager
+from self_reflection import TaskTelemetryLogger, SelfReflectionEngine
 
 
 class TestAdaptiveComedyAndAntiRepetition(unittest.TestCase):
@@ -145,6 +147,50 @@ class TestClassifierAndBugFixes(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("DISCORD_INTENT:", cleaned)
         self.assertNotIn("<think>", cleaned)
         self.assertIn("Hello dost, ho gaya kaam!", cleaned)
+
+
+class TestSelfAuditAndPromptCleanup(unittest.IsolatedAsyncioTestCase):
+    def test_prompt_manager_purges_stars_obsolete_and_duplicates(self):
+        with tempfile.TemporaryDirectory() as td:
+            p_file = os.path.join(td, "tillu_personality.json")
+            with open(p_file, "w", encoding="utf-8") as f:
+                json.dump({
+                    "active_tone": "Witty",
+                    "custom_instructions": [
+                        {"instruction": "**", "author": "TilluSelfAudit"},
+                        {"instruction": "[Self-Audit #336] Hamesha ADMIN_INTENT use karein for alphanumeric IGN.", "author": "TilluSelfAudit"},
+                        {"instruction": "Always greet new members warmly.", "author": "Admin"},
+                        {"instruction": "[Daily-Audit #340] Always greet new members warmly.", "author": "TilluSelfAudit"},
+                    ],
+                }, f)
+            pm = PromptManager(file_path=p_file, token="")
+            self.assertEqual(len(pm.custom_instructions), 1)
+            self.assertEqual(pm.custom_instructions[0]["instruction"], "Always greet new members warmly.")
+            # Adding duplicate or obsolete must return False
+            self.assertFalse(pm.add_instruction("[Self-Audit #345] Always greet new members warmly!", author="TilluSelfAudit"))
+            self.assertFalse(pm.add_instruction("**", author="TilluSelfAudit"))
+
+    async def test_self_reflection_skips_idle_and_rejects_star_capture(self):
+        with tempfile.TemporaryDirectory() as td:
+            tel = TaskTelemetryLogger(file_path=os.path.join(td, "tel.json"))
+            sr = SelfReflectionEngine(
+                telemetry=tel,
+                reflection_path=os.path.join(td, "sr.json"),
+                report_md_path=os.path.join(td, "rep.md"),
+                token="",
+            )
+            # Zero new tasks -> skip_if_idle must return skipped=True
+            idle_res = await sr.execute_audit_cycle(skip_if_idle=True, llm_reflection_fn=lambda _: "should not run")
+            self.assertTrue(idle_res.get("skipped"))
+
+            # Log 1 failed task and simulate LLM returning '**\nNext line' after Instruction:
+            tel.log_task("bad cmd", "Mod", 1, "gen", 2, "DISCORD", "test", success=False, error_message="boom")
+            res = await sr.execute_audit_cycle(
+                skip_if_idle=True,
+                llm_reflection_fn=lambda _: "Summary ok.\nInstruction: **\n",
+            )
+            self.assertNotEqual(res.get("auto_learned_improvement"), "**")
+            self.assertEqual(res.get("auto_learned_improvement"), "")
 
 
 if __name__ == "__main__":
