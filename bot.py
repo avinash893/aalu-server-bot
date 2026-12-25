@@ -69,11 +69,11 @@ if not GEMINI_API_KEYS and GEMINI_API_KEY:
     GEMINI_API_KEYS = [GEMINI_API_KEY]
 
 GEMINI_MODELS = [
-    "gemini-3-flash-preview",
-    "gemini-3.5-flash",
-    "gemini-3.1-flash-lite",
+    "gemini-helium",
+    "gemini-4-hydrogen",
     "gemini-3.8-flash",
-    "gemini-flash-latest",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
 ]
 
 # ── TILLU KNOWLEDGE & MEMORY SYSTEM (WITH GITHUB AUTO-SYNC) ──────────────────
@@ -333,11 +333,27 @@ DYNAMIC HINGLISH PERSONALITY & SARCASM RULES:
 - When Avinash (Owner / Boss) talks to you, show utmost loyalty, obedience, and respect ("Haan Boss!", "Jo hukum Sarkar!").
 - ZERO INTERNAL MONOLOGUE / NO THINKING DUMP: Never output "<think>" or step-by-step reasoning analysis. Output ONLY Tillu's direct conversational words.
 
-STRICT ANTI-REPETITION & 130+ MEME REPERTOIRE:
-- CRITICAL: STOP USING THE SAME PHRASES! Never repeat "Haan bhai", "Tillu hazir hai", "bolo kya scene hai", "kya scene hai bhai".
-- Use diverse, colorful Bollywood, Indian gaming, and Desi pop-culture memes from your 130+ meme bank (Hera Pheri, Mirzapur, Panchayat, Welcome, Munna Bhai, 3 Idiots, CarryMinati, Dynamo, etc.).
-- Switch your greeting, opening hook, and comedic punchline on EVERY response. No two responses should sound identical!
+STRICT ANTI-REPETITION & ADAPTIVE COMEDY:
+- CRITICAL: NEVER repeat canned phrases or quote the exact same Bollywood/meme verse across turns!
+- Every reply must use fresh wording, a varied opening, and the comedy style archetype given for this turn.
+- Only use a meme reference if you remix it freshly to fit the exact message; never repeat a joke or structure from recent turns.
 """
+
+
+def sanitize_discord_reply(text: str) -> str:
+    """Ensure internal routing tokens, <think> traces, and blank replies never leak into Discord."""
+    if not text:
+        return ""
+    text = clean_thought_process(text)
+    if not text:
+        return ""
+    text = re.sub(
+        r'\b(?:DISCORD_INTENT|START_INTENT|WHITELIST_INTENT|YOUTUBE_LIVE_INTENT|MEMBER_INTENT|GAME_INTENT|BOT_COMMAND|MEMORY_INTENT)\s*:[^\n\r]*',
+        '',
+        text,
+        flags=re.IGNORECASE,
+    ).strip()
+    return text
 
 
 def clean_thought_process(text: str) -> str:
@@ -658,7 +674,7 @@ async def find_channel_context_message(message: discord.Message, query: str) -> 
     return None
 
 
-def query_nvidia(prompt: str, system_instruction: str = None, max_tokens: int = 600) -> Optional[str]:
+def query_nvidia(prompt: str, system_instruction: str = None, max_tokens: int = 600, temperature: float = 0.8) -> Optional[str]:
     """Query NVIDIA NIM API as the primary engine with automatic key rolling (after 5-10 uses or 429)."""
     if not NVIDIA_API_KEYS:
         return None
@@ -682,7 +698,8 @@ def query_nvidia(prompt: str, system_instruction: str = None, max_tokens: int = 
             payload = {
                 "model": model,
                 "messages": messages,
-                "max_tokens": max(max_tokens, 1000)
+                "max_tokens": max(max_tokens, 1000),
+                "temperature": temperature,
             }
             try:
                 r = requests.post(
@@ -715,7 +732,7 @@ def query_nvidia(prompt: str, system_instruction: str = None, max_tokens: int = 
     return None
 
 
-def query_groq(prompt: str, system_instruction: str = None, max_tokens: int = 600) -> Optional[str]:
+def query_groq(prompt: str, system_instruction: str = None, max_tokens: int = 600, temperature: float = 0.8) -> Optional[str]:
     """Query Groq API with automatic key rotation and model fallback."""
     keys = GROQ_API_KEYS if GROQ_API_KEYS else ([GROQ_API_KEY] if GROQ_API_KEY else [])
     if not keys:
@@ -737,7 +754,8 @@ def query_groq(prompt: str, system_instruction: str = None, max_tokens: int = 60
             payload = {
                 "model": model,
                 "messages": messages,
-                "max_tokens": max_tokens
+                "max_tokens": max_tokens,
+                "temperature": temperature,
             }
             try:
                 r = requests.post(url, headers=headers, json=payload, timeout=10)
@@ -845,7 +863,7 @@ def process_update_channel_input(instruction: str) -> Dict[str, Any]:
 
 
 
-def build_full_system_context(user_name: str, user_id: int = 0, is_admin: bool = False, is_owner_user: bool = False, target_guild: discord.Guild = None) -> str:
+def build_full_system_context(user_name: str, user_id: int = 0, is_admin: bool = False, is_owner_user: bool = False, target_guild: discord.Guild = None, user_query: str = "", archetype_key: Optional[str] = None) -> str:
     """Constructs comprehensive live streamer telemetry, mood instructions, gaming analytics, and memory diary."""
     if is_owner_user:
         user_role_tag = "[USER ROLE: SERVER OWNER (AVINASH / BOSS / MALIK) - HIGHEST AUTHORITY, OBEY AT ALL COSTS]"
@@ -889,9 +907,9 @@ def build_full_system_context(user_name: str, user_id: int = 0, is_admin: bool =
         f"- Note: Minecraft server has been permanently shut down and deleted."
     )
 
-    # Dynamic mood instructions and 130+ meme anti-repetition injection
-    active_mood, mood_instructions = mood_engine.pick_mood(context_hint=user_name)
-    meme_injection = meme_engine.get_prompt_injection(active_mood.value, user_name)
+    # Dynamic mood instructions and adaptive anti-repetition comedy injection
+    active_mood, mood_instructions = mood_engine.pick_mood(context_hint=user_query or user_name)
+    meme_injection = meme_engine.get_prompt_injection(active_mood.value, user_query or user_name, archetype_key=archetype_key)
 
     bots_summary = bot_orch.format_inter_bot_context()
     if bots_summary:
@@ -926,91 +944,112 @@ def build_full_system_context(user_name: str, user_id: int = 0, is_admin: bool =
     )
 
 
-def query_gemini(prompt: str, user_name: str, user_id: int = 0, is_admin: bool = False, is_owner_user: bool = False, target_guild: discord.Guild = None) -> str:
-    keys = GEMINI_API_KEYS if GEMINI_API_KEYS else ([GEMINI_API_KEY] if GEMINI_API_KEY else [])
-    if not keys:
-        # If Gemini is not configured, directly query Groq!
-        groq_direct = query_groq(prompt, max_tokens=600)
-        if groq_direct:
-            return groq_direct
-        return "⚠️ Gemini & Groq API keys are not configured."
-
-    context = build_full_system_context(user_name, user_id, is_admin, is_owner_user, target_guild)
+def _call_llm_backends(prompt: str, context: str, temperature: float = 0.8) -> Optional[str]:
+    """Query NVIDIA -> Groq -> Gemini (Interactions SDK + REST fallback) cleanly."""
     final_prompt = (
         f"{context}"
-        f"Input from {user_name}:\n{prompt}\n\n"
+        f"Input:\n{prompt}\n\n"
         f"Tillu's Response:"
     )
 
-    # ── 1. PRIMARY ENGINE: NVIDIA AI (Primary option with automatic 5-10 call key rolling) ──
     try:
-        nvidia_resp = query_nvidia(prompt, system_instruction=final_prompt, max_tokens=600)
+        nvidia_resp = query_nvidia(prompt, system_instruction=final_prompt, max_tokens=1600, temperature=temperature)
         if nvidia_resp:
-            if user_id:
-                record_user_context(user_id, "user", prompt)
-                clean_text = re.sub(r'(ADMIN_INTENT|WHITELIST_INTENT|START_INTENT):[^\n\r]+', '', nvidia_resp).strip()
-                record_user_context(user_id, "model", clean_text or nvidia_resp)
             return nvidia_resp
     except Exception as ne:
         logging.warning(f"NVIDIA primary engine error, falling back to Groq: {ne}")
 
-    # ── 2. SECONDARY ENGINE: GROQ AI (Fast fallback via 4 keys) ──
     try:
-        groq_resp = query_groq(prompt, system_instruction=final_prompt, max_tokens=600)
+        groq_resp = query_groq(prompt, system_instruction=final_prompt, max_tokens=1600, temperature=temperature)
         if groq_resp:
-            if user_id:
-                record_user_context(user_id, "user", prompt)
-                clean_text = re.sub(r'(ADMIN_INTENT|WHITELIST_INTENT|START_INTENT):[^\n\r]+', '', groq_resp).strip()
-                record_user_context(user_id, "model", clean_text or groq_resp)
             return groq_resp
     except Exception as ge:
         logging.warning(f"Groq secondary engine error, falling back to Gemini: {ge}")
 
-    # ── 3. TERTIARY ENGINE: GEMINI AI FALLBACK ──
-    last_err = "No Gemini response"
+    keys = GEMINI_API_KEYS if GEMINI_API_KEYS else ([GEMINI_API_KEY] if GEMINI_API_KEY else [])
     for key in keys:
-        for model_name in GEMINI_MODELS:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={key}"
-            payload = {
-                "contents": [
-                    {
-                        "parts": [
-                            { "text": final_prompt }
-                        ]
-                    }
-                ],
-                "generationConfig": {
-                    "temperature": 0.5,
-                    "maxOutputTokens": 600
-                }
-            }
-            try:
-                r = requests.post(url, json=payload, timeout=12)
-                if r.status_code == 200:
-                    data = r.json()
-                    text = data.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+        # Try Google GenAI Interactions SDK (works with AQ.* keys on current models)
+        try:
+            from google import genai
+            client = genai.Client(api_key=key)
+            for model_name in GEMINI_MODELS:
+                try:
+                    inter = client.interactions.create(
+                        model=model_name,
+                        input=f"User message: {prompt}",
+                        system_instruction=context,
+                        generation_config={"temperature": temperature, "max_output_tokens": 1000},
+                    )
+                    text = clean_thought_process((inter.output_text or "").strip())
                     if text:
-                        text = clean_thought_process(text.strip())
+                        return text
+                except Exception as ie:
+                    logging.debug(f"Gemini Interactions {model_name} err: {ie}")
+                    continue
+        except Exception as ce:
+            logging.debug(f"Gemini GenAI SDK client init notice: {ce}")
+
+        # Legacy REST generateContent fallback for standard AIza keys
+        if key.startswith("AIza"):
+            for model_name in GEMINI_MODELS:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={key}"
+                payload = {
+                    "contents": [{"parts": [{"text": final_prompt}]}],
+                    "generationConfig": {"temperature": temperature, "maxOutputTokens": 600},
+                }
+                try:
+                    r = requests.post(url, json=payload, timeout=12)
+                    if r.status_code == 200:
+                        data = r.json()
+                        text = data.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
                         if text:
-                            if user_id:
-                                record_user_context(user_id, "user", prompt)
-                                clean_text = re.sub(r'(ADMIN_INTENT|WHITELIST_INTENT|START_INTENT):[^\n\r]+', '', text).strip()
-                                record_user_context(user_id, "model", clean_text or text)
-                            return text
-                else:
-                    last_err = f"{model_name} HTTP {r.status_code}: {r.text[:120]}"
-            except Exception as e:
-                last_err = f"{model_name} {type(e).__name__}: {str(e)[:120]}"
-                continue
+                            text = clean_thought_process(text.strip())
+                            if text:
+                                return text
+                except Exception:
+                    continue
+    return None
 
 
-    # ── SMART LOCAL FALLBACK (Runs if all Gemini & Groq models/keys are temporarily busy) ──
+def query_gemini(prompt: str, user_name: str, user_id: int = 0, is_admin: bool = False, is_owner_user: bool = False, target_guild: discord.Guild = None) -> str:
+    keys = GEMINI_API_KEYS if GEMINI_API_KEYS else ([GEMINI_API_KEY] if GEMINI_API_KEY else [])
+    if not keys and not NVIDIA_API_KEYS and not GROQ_API_KEYS:
+        return meme_engine.get_fallback_meme_response("busy")
+
+    arch_key, _ = meme_engine.pick_comedy_archetype(prompt)
+    context = build_full_system_context(user_name, user_id, is_admin, is_owner_user, target_guild, user_query=prompt, archetype_key=arch_key)
+    user_input = f"Message from {user_name}: {prompt}"
+    resp = _call_llm_backends(user_input, context, temperature=0.8)
+
+    # Anti-repetition verification & single rewrite if an old meme verse or recent phrasing slipped in
+    if resp and not any(tok in resp for tok in ("DISCORD_INTENT:", "START_INTENT:", "WHITELIST_INTENT:", "YOUTUBE_LIVE_INTENT:", "MEMBER_INTENT:", "GAME_INTENT:", "BOT_COMMAND:", "MEMORY_INTENT:")):
+        is_rep, reason = meme_engine.is_repetitive_reply(resp)
+        if is_rep:
+            logging.info(f"[AntiRepetition] Blocked candidate ({reason}), regenerating with alternate archetype...")
+            meme_engine.note_repeat_blocked()
+            alt_arch, _ = meme_engine.pick_comedy_archetype(prompt, exclude=[arch_key])
+            arch_key = alt_arch
+            alt_context = build_full_system_context(user_name, user_id, is_admin, is_owner_user, target_guild, user_query=prompt, archetype_key=alt_arch)
+            alt_context += f"\n[STRICT REWRITE RULE]: Your draft \"{resp[:160]}\" repeated an old phrase ({reason}). Write a COMPLETELY different punchline in fresh Hinglish."
+            rewritten = _call_llm_backends(user_input, alt_context, temperature=0.92)
+            if rewritten:
+                is_rep2, _ = meme_engine.is_repetitive_reply(rewritten)
+                if not is_rep2 or len(rewritten) > 6:
+                    resp = rewritten
+
+    if resp:
+        if user_id:
+            record_user_context(user_id, "user", prompt)
+            clean_text = sanitize_discord_reply(resp)
+            record_user_context(user_id, "model", clean_text or resp)
+        meme_engine.record_reply(sanitize_discord_reply(resp) or resp, archetype=arch_key)
+        return resp
+
+    # ── SMART LOCAL FALLBACK (Runs if all AI backends are temporarily unavailable) ──
     lower_p = prompt.lower()
-    # 1. Minecraft queries -> Server is permanently closed/deleted
     if any(w in lower_p for w in ["minecraft", "smp", "whitelist", "wl", "ip", "port", "server start", "hexacraft"]):
         return meme_engine.get_fallback_meme_response("minecraft_deleted")
 
-    # 2. YouTube Live Timing query
     if any(w in lower_p for w in ["live", "stream", "timing", "kab aayega", "youtube", "aalu live"]):
         try:
             return youtube_tracker.get_live_status_response()
@@ -1018,12 +1057,10 @@ def query_gemini(prompt: str, user_name: str, user_id: int = 0, is_admin: bool =
             opener = meme_engine.get_fresh_opener()
             return f"📺 {opener} Aalu daily shaam ya raat ko YouTube par live aata hai! Check out: https://youtube.com/@AALU_CHIPAS"
 
-    # 3. Member query
     if any(w in lower_p for w in ["members", "who is in server", "tag members", "list members"]):
         opener = meme_engine.get_fresh_opener()
         return f"👥 {opener} Server members dekhne aur tag karne ke liye `/members` ya `/tagmember <name>` use karo!"
 
-    # 4. Game history query
     if any(w in lower_p for w in ["games", "top games", "khel raha", "game history"]):
         opener = meme_engine.get_fresh_opener()
         return f"🎮 {opener} Community me log kya khel rahe hain dekhne ke liye `/topgames` ya `/gamehistory @user` use karo!"
@@ -1587,13 +1624,12 @@ async def handle_ask_request(interaction_or_ctx, query: str, user, guild=None, b
             return
 
     author_is_owner = is_owner(user, target_guild)
+    is_admin = is_privileged_user(user, target_guild)
     # OWNER_ONLY_MODE disabled so all members can chat with Tillu freely
     if OWNER_ONLY_MODE and not author_is_owner and not is_admin:
         if is_inter:
             await reply_fn(content="🤫 **Boss (Avinash) ne silent mode activate kiya hai!** Abhi Tillu sirf Owner ki sunega.")
         return
-
-    is_admin = is_privileged_user(user, target_guild)
 
     # 1. Retrieve exactly 1 referenced context message (upper message, searched user message, or previous message)
     msg_obj = interaction_or_ctx if isinstance(interaction_or_ctx, discord.Message) else getattr(interaction_or_ctx, "message", None)
@@ -1635,7 +1671,28 @@ async def handle_ask_request(interaction_or_ctx, query: str, user, guild=None, b
     user_id = getattr(user, "id", 0)
     answer = None
 
-    # Smart Hybrid Routing: Route commands, rules, actions & memory to Antigravity Agent; general chat to fast Gemini API
+    # Fast Bot-Need Analysis interception before calling general chat
+    if classification.system == TargetSystem.INTER_BOT and classification.action == "analyze_bot_need":
+        if not is_admin:
+            await reply_fn(content="🚫 **Permission Denied!** Sirf Server Owner, Admins aur Moderators hi bots analyze aur Discord me add kar sakte hain!")
+            return
+        from bot_need_analyzer import analyze_operator_bot_need, apply_bot_blueprint_to_guild, build_bot_need_embed_and_view
+        need_q = classification.parameters.get("need") or query
+        installed = [m.name for m in target_guild.members if m.bot] if target_guild else []
+        channels = [c.name for c in target_guild.channels] if target_guild else []
+        roles = [r.name for r in target_guild.roles] if target_guild else []
+        analysis = await asyncio.to_thread(analyze_operator_bot_need, need_q, installed, channels, roles)
+        prov_summary = ""
+        if target_guild and any(w in need_q.lower() for w in ["add", "setup", "provision", "create", "lagao", "laga do"]):
+            _, prov_summary = await apply_bot_blueprint_to_guild(target_guild, analysis, user)
+        embed, view = build_bot_need_embed_and_view(target_guild, user, analysis, is_privileged_fn=is_privileged_user, provisioned_summary=prov_summary)
+        if is_inter:
+            await safe_send_interaction(interaction_or_ctx, embed=embed, view=view, ephemeral=False)
+        elif hasattr(interaction_or_ctx, "channel") and interaction_or_ctx.channel:
+            await interaction_or_ctx.channel.send(embed=embed, view=view)
+        return
+
+    # Smart Hybrid Routing: Route commands, rules, actions & memory to Antigravity Agent; general chat to fast LLM
     is_general_chat = (classification.system == TargetSystem.GENERAL_CHAT)
 
     if not is_general_chat and antigravity_bridge.is_antigravity_available():
@@ -1772,28 +1829,43 @@ async def handle_ask_request(interaction_or_ctx, query: str, user, guild=None, b
                 await reply_fn(content=pending_msg)
                 return
 
-    # 5. Final output logic:
-    # - Slash Command Interaction -> Private Ephemeral reply (visible only to the user who ran it)
-    # - Prefix Command (!tillu) -> Auto-delete after 45s to avoid chat clutter
-    # - Normal chat in channel (on_message) -> Publicly visible as clean plain text, NO EMBEDS!
-    chunks = split_discord_chunks(answer, 1950)
+    # 5. Final output logic (sanitized, properly threaded, and reaction-learning wired):
+    final_clean = sanitize_discord_reply(answer)
+    if not final_clean:
+        final_clean = meme_engine.get_fallback_meme_response("general")
+
+    chunks = split_discord_chunks(final_clean, 1950)
+    sent_messages = []
     if is_inter:
         for c in chunks:
-            await reply_fn(content=c)
+            sent = await reply_fn(content=c, ephemeral=False)
+            if sent:
+                sent_messages.append(sent)
     elif isinstance(interaction_or_ctx, commands.Context):
         for c in chunks:
-            await reply_fn(content=c, delete_after=45)
+            sent = await reply_fn(content=c)
+            if sent:
+                sent_messages.append(sent)
     else:
-        # Normal chat in channel: Publicly visible clean plain text (NO EMBEDS!)
-        if hasattr(interaction_or_ctx, "channel"):
-            want_tts = bool(re.search(r'\b(tts|voice|awaaz|awaz|bol\s*ke|speak\s*out)\b', query, re.IGNORECASE))
-            is_mod_or_above = author_is_owner or is_privileged_user(user, target_guild)
-            allowed_m = discord.AllowedMentions(users=True, roles=True, everyone=False) if is_mod_or_above else discord.AllowedMentions.none()
-            for idx, c in enumerate(chunks):
-                await interaction_or_ctx.channel.send(content=c, tts=(want_tts if idx == 0 else False), allowed_mentions=allowed_m)
-        else:
-            for c in chunks:
-                await reply_fn(content=c)
+        want_tts = bool(re.search(r'\b(tts|voice|awaaz|awaz|bol\s*ke|speak\s*out)\b', query, re.IGNORECASE))
+        is_mod_or_above = author_is_owner or is_privileged_user(user, target_guild)
+        allowed_m = discord.AllowedMentions(users=True, roles=True, everyone=False, replied_user=False) if is_mod_or_above else discord.AllowedMentions.none()
+        for idx, c in enumerate(chunks):
+            sent = None
+            if hasattr(interaction_or_ctx, "reply"):
+                try:
+                    sent = await interaction_or_ctx.reply(content=c, tts=(want_tts if idx == 0 else False), allowed_mentions=allowed_m, mention_author=False)
+                except Exception:
+                    sent = None
+            if not sent and hasattr(interaction_or_ctx, "channel") and interaction_or_ctx.channel:
+                sent = await interaction_or_ctx.channel.send(content=c, tts=(want_tts if idx == 0 else False), allowed_mentions=allowed_m)
+            elif not sent:
+                sent = await reply_fn(content=c)
+            if sent:
+                sent_messages.append(sent)
+
+    if sent_messages and hasattr(sent_messages[0], "id"):
+        meme_engine.attach_message_id(sent_messages[0].id, final_clean)
 
     # Record telemetry for general chat completion
     try:
@@ -1845,7 +1917,7 @@ async def slash_tts(interaction: discord.Interaction, message: str):
 )
 async def slash_ask(interaction: discord.Interaction, query: str, attachment: Optional[discord.Attachment] = None):
     try:
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=False)
     except Exception:
         pass
     if attachment:
@@ -1929,18 +2001,112 @@ async def slash_meme(interaction: discord.Interaction, category: Optional[str] =
     embed.set_footer(text=f"Category: {m['category'].upper()} • 130+ Tillu Meme Vault")
     await safe_send_interaction(interaction, embed=embed)
 
-@bot.tree.command(name="memestats", description="View Tillu's 130+ Bollywood & Gaming meme library breakdown")
+@bot.tree.command(name="memestats", description="View Tillu's meme library, learned inside jokes, and anti-repetition stats")
 async def slash_memestats(interaction: discord.Interaction):
     total = meme_engine.get_total_count()
     cats = meme_engine.get_category_counts()
-    lines = [f"• **{cat.capitalize()}**: `{cnt}` memes" for cat, cnt in cats.items()]
+    stats = meme_engine.get_comedy_stats()
+    lines = [f"• **{cat.capitalize()}**: `{cnt}` lines" for cat, cnt in cats.items()]
+    top_arch = sorted(stats["archetype_scores"].items(), key=lambda x: x[1], reverse=True)[:3]
+    arch_str = ", ".join(f"`{k}` ({v:.2f})" for k, v in top_arch)
     embed = discord.Embed(
-        title=f"🎭 Tillu's 130+ Meme Vault ({total} Total)",
-        description="Tillu's anti-repetition engine actively cycles across 130+ curated memes to ensure 100% variety in every response:\n\n" + "\n".join(lines),
+        title=f"🎭 Tillu Adaptive Meme & Learning Vault ({total} Total)",
+        description=(
+            f"Tillu actively rotates reply formats, learns from 😂/🔥/🔁 reactions, and blocks overused verses:\n\n"
+            + "\n".join(lines)
+            + f"\n\n• **Repeats Blocked:** `{stats['repeats_blocked']}`\n• **Top Learned Styles:** {arch_str}"
+        ),
         color=0x2ECC71
     )
-    embed.set_footer(text="Anti-Repetition & Variety Engine Active • Synced to GitHub")
+    embed.set_footer(text="Adaptive Comedy Learning Engine • Synced to GitHub")
     await safe_send_interaction(interaction, embed=embed, ephemeral=True)
+
+@bot.tree.command(name="botneed", description="Analyze what Discord bot an admin/operator needs, provision channels, and add it")
+@app_commands.describe(
+    need="Describe what bot/features you need (e.g. 'anti-raid and tickets' or 'Valorant scrims')",
+    apply_setup="Automatically create recommended channels and role in Discord right away"
+)
+async def slash_botneed(interaction: discord.Interaction, need: str, apply_setup: bool = True):
+    if not is_privileged_user(interaction.user, interaction.guild):
+        await safe_send_interaction(interaction, "🚫 Sirf Server Owner, Admins aur Moderators hi bots analyze aur add kar sakte hain!", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=False)
+    from bot_need_analyzer import analyze_operator_bot_need, apply_bot_blueprint_to_guild, build_bot_need_embed_and_view
+    g = interaction.guild
+    installed = [m.name for m in g.members if m.bot] if g else []
+    channels = [c.name for c in g.channels] if g else []
+    roles = [r.name for r in g.roles] if g else []
+    analysis = await asyncio.to_thread(analyze_operator_bot_need, need, installed, channels, roles)
+    prov_summary = ""
+    if apply_setup and g:
+        _, prov_summary = await apply_bot_blueprint_to_guild(g, analysis, interaction.user)
+    embed, view = build_bot_need_embed_and_view(g, interaction.user, analysis, is_privileged_fn=is_privileged_user, provisioned_summary=prov_summary)
+    await safe_send_interaction(interaction, embed=embed, view=view, ephemeral=False)
+
+@bot.tree.command(name="learnmeme", description="Teach Tillu a new community joke, inside joke, or slang line")
+@app_commands.describe(line="The funny line or meme to teach Tillu", style="Style: funny, sarcastic, gaming, savage, wholesome")
+async def slash_learnmeme(interaction: discord.Interaction, line: str, style: Optional[str] = "funny"):
+    ok, msg = meme_engine.learn_meme(line, author=interaction.user.display_name, style=style or "funny")
+    if ok:
+        await safe_send_interaction(interaction, f"🧠 **Learned!** Tillu ab is line/vibe ko yaad rakhega aur fresh style me use karega:\n> *\"{line}\"*", ephemeral=False)
+    else:
+        await safe_send_interaction(interaction, f"⚠️ {msg}", ephemeral=True)
+
+@bot.tree.command(name="roast", description="Drop a fresh non-repetitive Hinglish roast on someone")
+@app_commands.describe(target="Member to playfully roast")
+async def slash_roast(interaction: discord.Interaction, target: Optional[discord.Member] = None):
+    await interaction.response.defer(ephemeral=False)
+    who = target.display_name if target else interaction.user.display_name
+    roast_prompt = f"Playfully roast {who} in crisp, original Hinglish (1-2 sentences, stream-safe, no explicit gaalis)."
+    reply = await asyncio.to_thread(query_gemini, roast_prompt, interaction.user.display_name, interaction.user.id, False, False, interaction.guild)
+    sent = await safe_send_interaction(interaction, f"🔥 **Tillu Roast for {who}:**\n{sanitize_discord_reply(reply) or reply}", ephemeral=False)
+    if sent and hasattr(sent, "id"):
+        meme_engine.attach_message_id(sent.id, reply)
+
+class QuickPollView(discord.ui.View):
+    def __init__(self, question: str, options: List[str], creator_name: str):
+        super().__init__(timeout=3600)
+        self.question = question
+        self.options = options
+        self.creator_name = creator_name
+        self.votes: Dict[int, int] = {}
+        for idx, opt in enumerate(options[:4]):
+            btn = discord.ui.Button(label=f"{idx+1}. {opt[:60]}", style=discord.ButtonStyle.primary, custom_id=f"poll_opt_{idx}")
+            btn.callback = self._make_callback(idx)
+            self.add_item(btn)
+
+    def _make_callback(self, idx: int):
+        async def _cb(interaction: discord.Interaction):
+            self.votes[interaction.user.id] = idx
+            counts = [sum(1 for v in self.votes.values() if v == i) for i in range(len(self.options))]
+            total = len(self.votes)
+            lines = []
+            for i, opt in enumerate(self.options):
+                pct = int((counts[i] / total) * 100) if total else 0
+                bar = "█" * max(1, pct // 10) if counts[i] else "░"
+                lines.append(f"**{i+1}. {opt}** — `{counts[i]}` votes ({pct}%)\n`{bar}`")
+            embed = discord.Embed(
+                title=f"📊 Poll: {self.question}",
+                description="\n\n".join(lines),
+                color=0x5865F2,
+            )
+            embed.set_footer(text=f"Total votes: {total} • Created by {self.creator_name}")
+            await interaction.response.edit_message(embed=embed, view=self)
+        return _cb
+
+@bot.tree.command(name="poll", description="Create an interactive button poll in Discord")
+@app_commands.describe(question="Poll question", options="Options separated by | (e.g. Valorant | CS2 | Horror)")
+async def slash_poll(interaction: discord.Interaction, question: str, options: str = "Yes | No"):
+    opts = [o.strip() for o in options.split("|") if o.strip()][:4]
+    if len(opts) < 2:
+        opts = ["Yes", "No"]
+    embed = discord.Embed(
+        title=f"📊 Poll: {question}",
+        description="\n\n".join(f"**{i+1}. {o}** — `0` votes" for i, o in enumerate(opts)),
+        color=0x5865F2,
+    )
+    embed.set_footer(text=f"Click a button to vote • Created by {interaction.user.display_name}")
+    await safe_send_interaction(interaction, embed=embed, view=QuickPollView(question, opts, interaction.user.display_name), ephemeral=False)
 
 @bot.tree.command(name="remember", description="Teach Tillu a fact, rule, or server setting to remember permanently")
 @app_commands.describe(fact="What should Tillu remember? (e.g. 'Server rules: No griefing' or 'End dimension opens on Sunday')")
@@ -2544,6 +2710,60 @@ async def cmd_memestats(ctx):
     embed.set_footer(text="Anti-Repetition & Variety Engine Active • Synced to GitHub")
     await ctx.send(embed=embed)
 
+@bot.command(name="botneed", aliases=["needbot", "analyzebot", "recommendbot"])
+async def cmd_botneed(ctx, *, need: str = None):
+    """Analyze what bot the admin/operator needs, provision channels, and provide 1-click OAuth2 invite."""
+    if not is_privileged_user(ctx.author, ctx.guild):
+        return await ctx.send("🚫 Sirf Server Owner, Admins aur Moderators hi bots analyze/add kar sakte hain!")
+    if not need:
+        return await ctx.send("❌ Usage: `!botneed <what bot/feature admin needs>`\nExample: `!botneed we need anti-raid protection and support tickets`")
+    from bot_need_analyzer import analyze_operator_bot_need, apply_bot_blueprint_to_guild, build_bot_need_embed_and_view
+    installed = [m.name for m in ctx.guild.members if m.bot] if ctx.guild else []
+    channels = [c.name for c in ctx.guild.channels] if ctx.guild else []
+    roles = [r.name for r in ctx.guild.roles] if ctx.guild else []
+    analysis = await asyncio.to_thread(analyze_operator_bot_need, need, installed, channels, roles)
+    prov_summary = ""
+    if ctx.guild and any(w in need.lower() for w in ["add", "setup", "provision", "create", "lagao", "laga do"]):
+        _, prov_summary = await apply_bot_blueprint_to_guild(ctx.guild, analysis, ctx.author)
+    embed, view = build_bot_need_embed_and_view(ctx.guild, ctx.author, analysis, is_privileged_fn=is_privileged_user, provisioned_summary=prov_summary)
+    await ctx.send(embed=embed, view=view)
+
+@bot.command(name="learnmeme", aliases=["addmeme", "teachjoke"])
+async def cmd_learnmeme(ctx, *, line: str = None):
+    if not line:
+        return await ctx.send("❌ Usage: `!learnmeme <funny line or community inside joke>`")
+    ok, msg = meme_engine.learn_meme(line, author=ctx.author.display_name, style="funny")
+    if ok:
+        await ctx.send(f"🧠 **Learned!** Tillu ne nayi line seekh li:\n> *\"{line}\"*")
+    else:
+        await ctx.send(f"⚠️ {msg}")
+
+@bot.command(name="roast", aliases=["burn"])
+async def cmd_roast(ctx, member: discord.Member = None):
+    target_name = member.display_name if member else ctx.author.display_name
+    roast_prompt = f"Playfully roast {target_name} in crisp, original Hinglish (1-2 sentences, stream-safe, no explicit gaalis)."
+    async with ctx.typing():
+        reply = await asyncio.to_thread(query_gemini, roast_prompt, ctx.author.display_name, ctx.author.id, False, False, ctx.guild)
+    sent = await ctx.reply(f"🔥 **Tillu Roast for {target_name}:**\n{sanitize_discord_reply(reply) or reply}", mention_author=False)
+    if sent and hasattr(sent, "id"):
+        meme_engine.attach_message_id(sent.id, reply)
+
+@bot.command(name="poll", aliases=["vote"])
+async def cmd_poll(ctx, *, args: str = None):
+    """Create an interactive Discord poll. Format: !poll Question | Option 1 | Option 2"""
+    if not args:
+        return await ctx.send("❌ Usage: `!poll <Question> | <Option 1> | <Option 2>`")
+    parts = [p.strip() for p in args.split("|") if p.strip()]
+    question = parts[0]
+    opts = parts[1:5] if len(parts) >= 3 else ["Yes", "No"]
+    embed = discord.Embed(
+        title=f"📊 Poll: {question}",
+        description="\n\n".join(f"**{i+1}. {o}** — `0` votes" for i, o in enumerate(opts)),
+        color=0x5865F2,
+    )
+    embed.set_footer(text=f"Click a button to vote • Created by {ctx.author.display_name}")
+    await ctx.send(embed=embed, view=QuickPollView(question, opts, ctx.author.display_name))
+
 @bot.command(name="addbot", aliases=["invitebot", "botinvite"])
 async def cmd_addbot(ctx, *, bot_query: str = None):
     """Generate secure 1-click OAuth2 invite link to add any bot to the server (Moderator+ only)."""
@@ -3118,13 +3338,13 @@ async def on_message(message: discord.Message):
         action_text = re.sub(r'\bnamed?\s*[:\-]+\s*', 'named ', action_text, flags=re.IGNORECASE)
         action_text = re.sub(r'\bcalled?\s*[:\-]+\s*', 'called ', action_text, flags=re.IGNORECASE)
 
-        # GUARD: Check context classifier - if this is targeting Minecraft, skip Discord management!
+        # GUARD: Check context classifier - if this is a deleted Minecraft query, skip Discord management!
         classification = classify_request(action_text, channel_name=getattr(message.channel, 'name', ''))
-        if classification.system != TargetSystem.MINECRAFT:
+        if classification.action != "minecraft_server_deleted":
             handled, resp = await parse_and_execute_discord_action(message, message.author, message.guild, action_text)
             if handled:
                 if resp:
-                    await message.channel.send(resp)
+                    await message.reply(resp, mention_author=False)
                 return
 
 
@@ -3436,6 +3656,20 @@ async def on_message(message: discord.Message):
             await handle_ask_request(message, query, user=message.author, guild=message.guild, bypass_cooldown=True)
     except Exception as e:
         logging.error(f"[on_message] Error handling query for Tillu: {e}")
+
+@bot.event
+async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
+    """Learn from community emoji reactions on Tillu's replies (😂/🔥/💀 boost, 🔁/👎/😐 cool down)."""
+    if bot.user and payload.user_id == bot.user.id:
+        return
+    emoji_str = str(payload.emoji)
+    positive = {"😂", "🤣", "🔥", "💀", "❤️", "💯", "👍", "😭", "🗿", "👌"}
+    negative = {"🔁", "😐", "😒", "👎", "🥱"}
+    if emoji_str in positive:
+        meme_engine.record_reaction_feedback(payload.message_id, is_positive=True)
+    elif emoji_str in negative:
+        meme_engine.record_reaction_feedback(payload.message_id, is_positive=False)
+
 
 @bot.event
 async def on_interaction(interaction: discord.Interaction):

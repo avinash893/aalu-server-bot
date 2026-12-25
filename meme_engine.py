@@ -1,14 +1,25 @@
 """
-Tillu Meme & Anti-Repetition Engine
-Contains a rich catalog of 130+ iconic Bollywood, Indian gaming, Desi OTT, and Gen-Z memes.
-Eliminates repetitive phrases by actively managing variety, banned starters, dynamic meme injections,
-and LRU history tracking.
+Tillu Adaptive Meme, Anti-Repetition & Comedy Learning Engine
+-----------------------------------------------------------
+Prevents Tillu from repeating the same meme verses/punchlines over and over by:
+1. Rotating across 8 distinct comedic reply archetypes (not just quoting Bollywood lines).
+2. Tracking recent actual replies, openings, meme IDs, and 4-grams persistently across restarts.
+3. Rejecting/rewriting candidate replies that echo recent verses or overused catchphrases.
+4. Learning from community feedback (emoji reactions, taught memes/inside-jokes, and high-hit originals).
 """
 
+import os
+import re
+import json
+import time
+import base64
 import random
 import logging
+import threading
 from collections import deque
 from typing import List, Dict, Any, Optional, Tuple
+
+import requests
 
 logger = logging.getLogger("TilluMemeEngine")
 
@@ -19,6 +30,20 @@ BANNED_REPETITIVE_STARTERS = [
     "kya scene hai",
     "ab bolo kya scene hai",
     "bhai bolo kya scene hai",
+]
+
+OVERUSED_MEME_VERSES = [
+    "25 din me paisa double",
+    "25 din mein paisa double",
+    "overacting ke 50 rupay kaat",
+    "subah se na ek aaloo bika hai",
+    "utha le re baba",
+    "gajab beizzati hai",
+    "aayein baigan",
+    "ye bhi theek hai",
+    "moye moye",
+    "systumm hang",
+    "delulu is the solulu",
 ]
 
 DYNAMIC_OPENERS = [
@@ -51,11 +76,47 @@ DYNAMIC_OPENERS = [
     "Dhyan do yahan,",
     "Arre chacha,",
     "Zara ruko,",
-    "Sun re gamer,"
+    "Sun re gamer,",
 ]
 
+# 8 distinct comedic reply archetypes so Tillu changes *how* it answers, not just swaps quotes
+COMEDY_ARCHETYPES: Dict[str, Dict[str, str]] = {
+    "observational_roast": {
+        "label": "Observational Roast",
+        "guidance": "Point out a hilariously specific detail or contradiction in what the user actually typed. Zero recycled movie quotes — build original banter from their message.",
+    },
+    "deadpan_one_liner": {
+        "label": "Deadpan One-Liner",
+        "guidance": "Deliver an ultra-dry, minimalist reality check in 1 crisp line, like an unimpressed friend sitting across the room.",
+    },
+    "desi_metaphor": {
+        "label": "Desi Hostel/Life Metaphor",
+        "guidance": "Compare their situation to an everyday Indian college/hostel/chai-tapri/traffic/exam moment invented fresh on the spot.",
+    },
+    "fake_breaking_news": {
+        "label": "Fake Breaking News / Patch Note",
+        "guidance": "Frame the reply like a tiny absurd Breaking News bulletin or Discord Patch Note about the user or topic (1-2 sentences).",
+    },
+    "question_flip": {
+        "label": "Counter-Question Flip",
+        "guidance": "Answer cleanly and flip a witty, unexpected counter-question right back at the user to tease them.",
+    },
+    "pop_culture_remix": {
+        "label": "Fresh Pop-Culture Remix",
+        "guidance": "ONLY if natural, remix/twist a Bollywood, gaming, or internet reference into a brand-new wording suited to this exact context — NEVER copy-paste the stock catchphrase verbatim.",
+    },
+    "self_aware_ai_drama": {
+        "label": "Overworked Co-Host Drama",
+        "guidance": "React like a dramatic sleep-deprived co-host juggling Discord chaos without using tired '0s and 1s' or 'RAM 99%' lines.",
+    },
+    "community_lore_callback": {
+        "label": "Inside-Joke & Lore Callback",
+        "guidance": "Weave in a learned server inside-joke, community meme, or user vibe if relevant, keeping it fresh and conversational.",
+    },
+}
+
 # ─────────────────────────────────────────────────────────────────────────────
-# 130+ ICONIC MEMES CATALOG
+# 130+ ICONIC MEMES CATALOG (kept for !meme drops & remix inspiration)
 # ─────────────────────────────────────────────────────────────────────────────
 MEME_CATALOG: List[Dict[str, Any]] = [
     # ── Sarcastic & Witty (26 Memes) ─────────────────────────────────────────
@@ -213,65 +274,206 @@ MEME_CATALOG: List[Dict[str, Any]] = [
     {"id": "who_12", "category": "wholesome", "text": "Chill scene hai dosto, koi load nahi lene ka!", "origin": "Relaxed Vibe"},
     {"id": "who_13", "category": "wholesome", "text": "Jo baat hai bhai, tumhara alag hi swag hai!", "origin": "Swag Compliment"},
     {"id": "who_14", "category": "wholesome", "text": "Kahin bhi jao, par aana Aalu ke stream pe hi padega!", "origin": "Community Pride"},
-    {"id": "who_15", "category": "wholesome", "text": "Sabka badla lega re tera Tillu!", "origin": "Wasseypur Twist"}
+    {"id": "who_15", "category": "wholesome", "text": "Sabka badla lega re tera Tillu!", "origin": "Wasseypur Twist"},
 ]
+
+_STOPWORDS = {
+    "hai", "hain", "ho", "ka", "ki", "ke", "ko", "me", "mein", "pe", "par", "se", "to", "toh",
+    "ye", "yeh", "wo", "woh", "kya", "bhai", "yaar", "bro", "re", "the", "a", "an", "is", "are",
+    "in", "on", "of", "for", "and", "or", "kar", "karo", "na", "nahi", "aur", "bhi", "hi", "hum",
+    "tum", "main", "aap", "mera", "tera", "apna", "ek", "koi", "sab", "bas", "ab", "tha", "thi",
+}
+
+
+def _tokenize(text: str) -> List[str]:
+    return re.findall(r"[a-z0-9]{2,}", (text or "").lower())
+
+
+def _content_tokens(text: str) -> set[str]:
+    return {t for t in _tokenize(text) if t not in _STOPWORDS}
+
+
+def _ngrams(tokens: List[str], n: int = 4) -> set[tuple]:
+    if len(tokens) < n:
+        return set()
+    return {tuple(tokens[i:i + n]) for i in range(len(tokens) - n + 1)}
 
 
 class MemeEngine:
     """
-    Manages 130+ memes, tracks recent phrase history, and injects fresh,
-    unrepeated comedy and openers into Tillu's conversational flow.
+    Manages curated + community-learned memes, rotates reply archetypes,
+    tracks recent phrasing persistently, detects repetition, and learns from reactions.
     """
 
-    def __init__(self):
-        self.memes: List[Dict[str, Any]] = MEME_CATALOG
-        self.recent_meme_ids: deque = deque(maxlen=30)
-        self.recent_openers: deque = deque(maxlen=15)
+    def __init__(self, state_path: Optional[str] = None, repo: Optional[str] = None, token: Optional[str] = None):
+        base_dir = os.path.dirname(__file__)
+        self.state_path = state_path or os.path.join(base_dir, "data", "learned_comedy.json")
+        self.repo = repo or os.environ.get("GITHUB_REPO", "avinash893/aalu-server-bot")
+        self.token = token or os.environ.get("GITHUB_TOKEN", "")
+        self.lock = threading.Lock()
+
+        self.memes: List[Dict[str, Any]] = list(MEME_CATALOG)
+        self.recent_meme_ids: deque = deque(maxlen=50)
+        self.recent_openers: deque = deque(maxlen=20)
+        self.recent_replies: deque = deque(maxlen=35)
+        self.recent_archetypes: deque = deque(maxlen=12)
+        self.recent_phrases: deque = deque(maxlen=25)
+        self.learned_jokes: List[Dict[str, Any]] = []
+        self.archetype_scores: Dict[str, float] = {k: 1.0 for k in COMEDY_ARCHETYPES}
+        self.message_metadata: Dict[str, Dict[str, Any]] = {}  # discord_msg_id -> {archetype, reply, meme_ids, rated}
+        self.repeats_blocked_count: int = 0
+
+        os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
+        self.load_state()
+
+    def load_state(self):
+        with self.lock:
+            if not os.path.exists(self.state_path):
+                return
+            try:
+                with open(self.state_path, "r", encoding="utf-8-sig") as f:
+                    data = json.load(f)
+                self.recent_meme_ids = deque(data.get("recent_meme_ids", []), maxlen=50)
+                self.recent_openers = deque(data.get("recent_openers", []), maxlen=20)
+                self.recent_replies = deque(data.get("recent_replies", []), maxlen=35)
+                self.recent_archetypes = deque(data.get("recent_archetypes", []), maxlen=12)
+                self.recent_phrases = deque(data.get("recent_phrases", []), maxlen=25)
+                self.learned_jokes = data.get("learned_jokes", [])
+                saved_scores = data.get("archetype_scores", {})
+                for k in COMEDY_ARCHETYPES:
+                    if k in saved_scores:
+                        self.archetype_scores[k] = max(0.25, min(3.5, float(saved_scores[k])))
+                self.repeats_blocked_count = int(data.get("repeats_blocked_count", 0))
+            except Exception as e:
+                logger.warning(f"Failed loading learned comedy state: {e}")
+
+    def save_state(self, sync_github: bool = False):
+        with self.lock:
+            data = {
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "recent_meme_ids": list(self.recent_meme_ids),
+                "recent_openers": list(self.recent_openers),
+                "recent_replies": list(self.recent_replies),
+                "recent_archetypes": list(self.recent_archetypes),
+                "recent_phrases": list(self.recent_phrases),
+                "learned_jokes": self.learned_jokes[-120:],
+                "archetype_scores": self.archetype_scores,
+                "repeats_blocked_count": self.repeats_blocked_count,
+            }
+            tmp = self.state_path + ".tmp"
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(data, f, indent=2, ensure_ascii=False)
+                os.replace(tmp, self.state_path)
+            except Exception as e:
+                logger.warning(f"Failed saving learned comedy state: {e}")
+        if sync_github and self.repo and self.token:
+            self._push_github(data)
+
+    def _push_github(self, data: Dict[str, Any]):
+        def _task():
+            url = f"https://api.github.com/repos/{self.repo}/contents/data/learned_comedy.json"
+            headers = {"Accept": "application/vnd.github.v3+json", "Authorization": f"token {self.token}"}
+            sha = None
+            try:
+                r = requests.get(url, headers=headers, timeout=8)
+                if r.status_code == 200:
+                    sha = r.json().get("sha")
+            except Exception:
+                pass
+            payload = {
+                "message": "chore: update Tillu learned comedy state",
+                "content": base64.b64encode(json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")).decode("utf-8"),
+            }
+            if sha:
+                payload["sha"] = sha
+            try:
+                requests.put(url, headers=headers, json=payload, timeout=12)
+            except Exception:
+                pass
+
+        threading.Thread(target=_task, daemon=True).start()
 
     def get_total_count(self) -> int:
-        return len(self.memes)
+        return len(self.memes) + len(self.learned_jokes)
 
     def get_category_counts(self) -> Dict[str, int]:
         counts: Dict[str, int] = {}
         for m in self.memes:
             c = m["category"]
             counts[c] = counts.get(c, 0) + 1
+        if self.learned_jokes:
+            counts["learned"] = len(self.learned_jokes)
         return counts
 
     def get_fresh_opener(self) -> str:
         """Picks a conversational opener that hasn't been used recently."""
-        available = [op for op in DYNAMIC_OPENERS if op not in self.recent_openers]
-        if not available:
-            available = DYNAMIC_OPENERS
-        chosen = random.choice(available)
-        self.recent_openers.append(chosen)
-        return chosen
+        with self.lock:
+            available = [op for op in DYNAMIC_OPENERS if op not in self.recent_openers]
+            if not available:
+                available = DYNAMIC_OPENERS
+            chosen = random.choice(available)
+            self.recent_openers.append(chosen)
+            return chosen
 
     def pick_fresh_memes(self, category: Optional[str] = None, count: int = 3) -> List[Dict[str, Any]]:
-        """
-        Picks 'count' memes matching the category (or diverse) avoiding recently used ones.
-        """
-        if category:
-            pool = [m for m in self.memes if m["category"].lower() == category.lower()]
-            if not pool:
-                pool = self.memes
-        else:
-            pool = self.memes
+        """Picks memes + high-rated learned jokes avoiding recently used items."""
+        with self.lock:
+            pool = list(self.memes)
+            for idx, lj in enumerate(self.learned_jokes):
+                if float(lj.get("score", 1.0)) >= 0.4:
+                    pool.append({
+                        "id": lj.get("id", f"learned_{idx}"),
+                        "category": lj.get("style", "learned"),
+                        "text": lj.get("text", ""),
+                        "origin": f"Learned from {lj.get('author', 'Community')}",
+                    })
 
-        # Filter out recently used
-        fresh_pool = [m for m in pool if m["id"] not in self.recent_meme_ids]
-        if len(fresh_pool) < count:
-            fresh_pool = pool
+            if category:
+                cat_pool = [m for m in pool if m["category"].lower() == category.lower()]
+                if cat_pool:
+                    pool = cat_pool
 
-        selected = random.sample(fresh_pool, min(count, len(fresh_pool)))
-        for m in selected:
-            self.recent_meme_ids.append(m["id"])
-        return selected
+            fresh_pool = [m for m in pool if m["id"] not in self.recent_meme_ids]
+            if len(fresh_pool) < count:
+                fresh_pool = pool
 
-    def get_prompt_injection(self, mood_name: str, user_query: str) -> str:
+            selected = random.sample(fresh_pool, min(count, len(fresh_pool)))
+            for m in selected:
+                self.recent_meme_ids.append(m["id"])
+            return selected
+
+    def pick_comedy_archetype(self, user_query: str = "", exclude: Optional[List[str]] = None) -> Tuple[str, Dict[str, str]]:
+        """Rotates across distinct reply archetypes weighted by community reaction scores."""
+        excluded = set(exclude or [])
+        with self.lock:
+            # Never repeat the last 3 used archetypes if alternatives exist
+            recent_block = set(list(self.recent_archetypes)[-3:]) | excluded
+            candidates = [k for k in COMEDY_ARCHETYPES if k not in recent_block]
+            if not candidates:
+                candidates = [k for k in COMEDY_ARCHETYPES if k not in excluded] or list(COMEDY_ARCHETYPES.keys())
+
+            q_low = (user_query or "").lower()
+            weights = []
+            for k in candidates:
+                w = self.archetype_scores.get(k, 1.0)
+                if k == "community_lore_callback" and not self.learned_jokes:
+                    w *= 0.45
+                if k == "pop_culture_remix" and len(self.recent_replies) >= 3:
+                    # Keep movie-quote style at reasonable cap so it doesn't dominate every reply
+                    w *= 0.75
+                if any(word in q_low for word in ["why", "kaise", "kya", "how", "?"]) and k == "question_flip":
+                    w *= 1.3
+                weights.append(max(0.1, w))
+
+            chosen_key = random.choices(candidates, weights=weights, k=1)[0]
+            self.recent_archetypes.append(chosen_key)
+            return chosen_key, COMEDY_ARCHETYPES[chosen_key]
+
+    def get_prompt_injection(self, mood_name: str, user_query: str, archetype_key: Optional[str] = None) -> str:
         """
-        Generates strict anti-repetition guidance and a freshly selected set of 3-4 memes
-        to prime the LLM for natural, witty, non-repetitive responses.
+        Generates strict anti-repetition rules, archetype framing, learned community jokes,
+        and recently used phrases to AVOID so Tillu gives genuinely varied replies.
         """
         category_map = {
             "sarcastic": "sarcastic",
@@ -280,56 +482,262 @@ class MemeEngine:
             "savage": "savage",
             "wholesome": "wholesome",
         }
-        target_cat = category_map.get(mood_name.lower(), "funny")
-        
-        # If user query is clearly about games/streaming, skew toward gaming
-        q_low = user_query.lower()
-        if any(w in q_low for w in ["game", "play", "valorant", "bgmi", "stream", "live", "noob", "pro", "clutch", "headshot"]):
+        target_cat = category_map.get((mood_name or "").lower(), "funny")
+
+        q_low = (user_query or "").lower()
+        if any(w in q_low for w in ["game", "play", "valorant", "bgmi", "stream", "live", "noob", "pro", "clutch", "headshot", "cs2"]):
             target_cat = "gaming"
 
-        memes = self.pick_fresh_memes(target_cat, count=3)
-        # Pick 1 wild random meme from any other category for unexpected wit
-        wild_pool = [m for m in self.memes if m["category"] != target_cat]
-        wild_meme = random.choice(wild_pool) if wild_pool else None
+        if archetype_key and archetype_key in COMEDY_ARCHETYPES:
+            arch_key = archetype_key
+            arch_info = COMEDY_ARCHETYPES[arch_key]
+        else:
+            arch_key, arch_info = self.pick_comedy_archetype(user_query)
 
-        meme_lines = [f"- \"{m['text']}\" ({m['origin']})" for m in memes]
-        if wild_meme:
-            meme_lines.append(f"- Wildcard: \"{wild_meme['text']}\" ({wild_meme['origin']})")
+        memes = self.pick_fresh_memes(target_cat, count=2)
+        with self.lock:
+            learned_top = sorted(self.learned_jokes, key=lambda x: float(x.get("score", 1.0)), reverse=True)[:4]
+            recent_lines = [r[:90] for r in list(self.recent_replies)[-6:]]
+            banned_phrases = list(BANNED_REPETITIVE_STARTERS) + list(OVERUSED_MEME_VERSES) + list(self.recent_phrases)[-8:]
 
-        recents_warning = ", ".join(f"'{b}'" for b in BANNED_REPETITIVE_STARTERS)
         suggested_opener = self.get_fresh_opener()
+        inspiration_lines = [f"- Vibe concept ({m['origin']}): don't copy verbatim, twist fresh if used: \"{m['text']}\"" for m in memes]
+        for lj in learned_top:
+            inspiration_lines.append(f"- Community inside-joke/learned line: \"{lj.get('text')}\"")
 
-        return (
-            f"[ANTI-REPETITION DIRECTIVE & 130+ MEME ENGINE]:\n"
-            f"1. FORBIDDEN OVERUSED PHRASES: Never use or repeat: {recents_warning}.\n"
-            f"2. OPENER VARIETY: Do not start every message the same way. Suggested opening vibe: \"{suggested_opener}\" (or start directly with the punchline/answer).\n"
-            f"3. DYNAMIC MEME INSPIRATION (Use or adapt naturally when fitting, don't force all):\n"
-            + "\n".join(meme_lines) + "\n"
-            f"4. Keep it ultra-fresh, witty, and punchy (1-3 sentences max). Never sound like a broken script!"
-        )
+        lines = [
+            "[ADAPTIVE COMEDY & ANTI-REPETITION ENGINE]:",
+            f"- REQUIRED REPLY STYLE FOR THIS TURN: **{arch_info['label']}** (`{arch_key}`)",
+            f"  Style Rule: {arch_info['guidance']}",
+            f"- FORBIDDEN OVERUSED PHRASES (NEVER say or repeat): {', '.join(repr(p) for p in banned_phrases[:14])}.",
+            f"- OPENER VARIETY: Vary your sentence start (jump straight into the point or try vibe \"{suggested_opener}\"). Never repeat your last reply's opener.",
+        ]
+        if recent_lines:
+            lines.append("- DO NOT ECHO YOUR RECENT REPLIES (use a completely different structure and punchline):")
+            for rl in recent_lines[-4:]:
+                lines.append(f"  * Already said recently: \"{rl}\"")
+
+        lines.append("- DYNAMIC MEME INSPIRATION (remix/twist fresh only when fitting, never copy-paste stock catchphrases):")
+        lines.extend(inspiration_lines[:3])
+        if arch_key not in ("pop_culture_remix", "community_lore_callback"):
+            lines.append("- ORIGINAL HUMOR PRIORITY: Invent an original line tailored to this exact message rather than dropping a canned movie meme.")
+
+        lines.append("- Length: 1 to 3 crisp, natural Hinglish sentences.")
+        return "\n".join(lines)
+
+    def is_repetitive_reply(self, candidate: str) -> Tuple[bool, str]:
+        """Checks if a candidate reply repeats recent Tillu replies, banned openers, or overused meme verses."""
+        if not candidate or len(candidate.strip()) < 4:
+            return False, ""
+
+        low = candidate.lower().strip()
+        for banned in BANNED_REPETITIVE_STARTERS:
+            if low.startswith(banned):
+                return True, f"banned starter '{banned}'"
+
+        for verse in OVERUSED_MEME_VERSES:
+            if verse in low:
+                return True, f"overused meme verse '{verse}'"
+
+        cand_tokens = _tokenize(low)
+        cand_content = _content_tokens(low)
+        cand_4grams = _ngrams(cand_tokens, 4)
+
+        with self.lock:
+            recent_snap = list(self.recent_replies)[-15:]
+            recent_ph = list(self.recent_phrases)[-15:]
+
+        for rp in recent_ph:
+            if len(rp) >= 12 and rp in low:
+                return True, f"recent phrase '{rp}'"
+
+        cand_start = " ".join(cand_tokens[:3])
+        for prev in recent_snap:
+            prev_low = prev.lower().strip()
+            if prev_low == low:
+                return True, "exact duplicate of recent reply"
+            prev_tokens = _tokenize(prev_low)
+            if cand_start and len(cand_tokens) >= 5 and cand_start == " ".join(prev_tokens[:3]):
+                return True, f"repeated opening '{cand_start}'"
+            if cand_4grams and (cand_4grams & _ngrams(prev_tokens, 4)):
+                return True, "shared 4-word phrase with recent reply"
+            prev_content = _content_tokens(prev_low)
+            if len(cand_content) >= 5 and len(prev_content) >= 5:
+                overlap = len(cand_content & prev_content) / max(1, len(cand_content | prev_content))
+                if overlap >= 0.58:
+                    return True, f"high content overlap ({overlap:.2f})"
+
+        return False, ""
+
+    def note_repeat_blocked(self):
+        with self.lock:
+            self.repeats_blocked_count += 1
+
+    def record_reply(
+        self,
+        reply_text: str,
+        archetype: Optional[str] = None,
+        meme_ids: Optional[List[str]] = None,
+        message_id: Optional[int] = None,
+    ):
+        """Records a sent reply persistently so future turns never repeat its phrasing or hook."""
+        clean = (reply_text or "").strip()
+        if not clean:
+            return
+        with self.lock:
+            self.recent_replies.append(clean[:320])
+            # Extract opening/clause fingerprint (first 4-6 words) to block exact hook reuse
+            words = _tokenize(clean)
+            if len(words) >= 4:
+                self.recent_phrases.append(" ".join(words[:4]))
+            if archetype and archetype in COMEDY_ARCHETYPES:
+                if not self.recent_archetypes or self.recent_archetypes[-1] != archetype:
+                    self.recent_archetypes.append(archetype)
+            for mid in (meme_ids or []):
+                self.recent_meme_ids.append(mid)
+            if message_id:
+                if len(self.message_metadata) > 200:
+                    oldest_key = next(iter(self.message_metadata))
+                    self.message_metadata.pop(oldest_key, None)
+                self.message_metadata[str(message_id)] = {
+                    "archetype": archetype or (self.recent_archetypes[-1] if self.recent_archetypes else "observational_roast"),
+                    "reply": clean[:320],
+                    "meme_ids": meme_ids or [],
+                    "score_delta": 0,
+                }
+        self.save_state()
+
+    def attach_message_id(self, message_id: int, reply_text: str):
+        """Links a sent Discord message ID to its reply metadata for emoji-reaction learning."""
+        if not message_id:
+            return
+        with self.lock:
+            arch = self.recent_archetypes[-1] if self.recent_archetypes else "observational_roast"
+            if len(self.message_metadata) > 200:
+                oldest_key = next(iter(self.message_metadata))
+                self.message_metadata.pop(oldest_key, None)
+            self.message_metadata[str(message_id)] = {
+                "archetype": arch,
+                "reply": (reply_text or "")[:320],
+                "score_delta": 0,
+            }
+
+    def learn_meme(
+        self,
+        text: str,
+        author: str = "Community",
+        style: str = "learned",
+        tags: Optional[List[str]] = None,
+    ) -> Tuple[bool, str]:
+        """Saves a new community joke, slang, or meme line into Tillu's adaptive vault."""
+        clean = (text or "").strip().strip('"').strip("'")
+        if len(clean) < 4:
+            return False, "Joke/meme text too short!"
+        low = clean.lower()
+        with self.lock:
+            if any(j.get("text", "").lower() == low for j in self.learned_jokes):
+                return False, "Yeh meme/line pehle se hi Tillu ke learned vault me hai!"
+            entry = {
+                "id": f"learned_{int(time.time())}_{len(self.learned_jokes)}",
+                "text": clean[:240],
+                "author": author,
+                "style": style,
+                "tags": tags or [],
+                "score": 1.2,
+                "positive_reactions": 0,
+                "negative_reactions": 0,
+                "learned_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
+            }
+            self.learned_jokes.append(entry)
+        self.save_state(sync_github=True)
+        return True, f"Learned new {style} line from {author}!"
+
+    def record_reaction_feedback(self, message_id: int, is_positive: bool = True) -> Optional[str]:
+        """Learns from emoji reactions on Tillu replies: boosts winning styles, cools repetitive ones."""
+        with self.lock:
+            meta = self.message_metadata.get(str(message_id))
+            if not meta:
+                return None
+            arch = meta.get("archetype", "observational_roast")
+            curr = self.archetype_scores.get(arch, 1.0)
+            delta = 0.15 if is_positive else -0.20
+            self.archetype_scores[arch] = round(max(0.25, min(3.5, curr + delta)), 3)
+            meta["score_delta"] = meta.get("score_delta", 0) + (1 if is_positive else -1)
+
+            reply_text = meta.get("reply", "")
+            # Update matching learned joke or auto-promote standout funny original reply on >=2 net positive reactions
+            if reply_text:
+                low_rep = reply_text.lower()
+                matched_learned = False
+                for lj in self.learned_jokes:
+                    if lj.get("text", "").lower() in low_rep:
+                        matched_learned = True
+                        if is_positive:
+                            lj["positive_reactions"] = lj.get("positive_reactions", 0) + 1
+                            lj["score"] = round(min(4.0, float(lj.get("score", 1.0)) + 0.2), 2)
+                        else:
+                            lj["negative_reactions"] = lj.get("negative_reactions", 0) + 1
+                            lj["score"] = round(max(0.1, float(lj.get("score", 1.0)) - 0.25), 2)
+                if (
+                    is_positive
+                    and not matched_learned
+                    and meta["score_delta"] >= 2
+                    and 15 <= len(reply_text) <= 180
+                    and not any(v in low_rep for v in OVERUSED_MEME_VERSES)
+                    and not any(j.get("text", "").lower() == low_rep for j in self.learned_jokes)
+                ):
+                    self.learned_jokes.append({
+                        "id": f"auto_{int(time.time())}",
+                        "text": reply_text,
+                        "author": "Community Top-Rated",
+                        "style": arch,
+                        "tags": ["auto_promoted"],
+                        "score": 1.5,
+                        "positive_reactions": meta["score_delta"],
+                        "negative_reactions": 0,
+                        "learned_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
+                    })
+        self.save_state()
+        return arch
+
+    def get_comedy_stats(self) -> Dict[str, Any]:
+        with self.lock:
+            return {
+                "catalog_count": len(self.memes),
+                "learned_count": len(self.learned_jokes),
+                "recent_replies_tracked": len(self.recent_replies),
+                "repeats_blocked": self.repeats_blocked_count,
+                "archetype_scores": dict(self.archetype_scores),
+                "top_learned": sorted(self.learned_jokes, key=lambda x: float(x.get("score", 1.0)), reverse=True)[:5],
+            }
 
     def get_fallback_meme_response(self, context_type: str = "general") -> str:
         """
         Returns a completely fresh meme-infused string for offline/fallback scenarios,
-        guaranteeing Tillu never repeats the exact same fallback twice.
+        avoiding recent fallbacks.
         """
         opener = self.get_fresh_opener()
         if context_type == "minecraft_deleted":
             pool = [
                 f"{opener} Minecraft server to kabka delete ho gaya re baba! Khatam, tata, bye-bye! Ab Aalu YouTube streams par live game khelta hai, wahan chalo: `/livetiming` 📺",
-                f"{opener} Subah se na ek block toota hai na aaloo bika hai! Server permanently band ho chuka hai bhai, YouTube live pe dhyan do: `/livetiming` 🚀",
-                f"{opener} Dekh raha hai Binod? Server delete ho gaya fir bhi IP mang rahe hain! Aalu ke YouTube streams pe aao: https://youtube.com/@AALU_CHIPAS 🎮",
-                f"{opener} Utha le re baba... Minecraft server ko to kabka mukti mil gayi! Ab YouTube gaming ka zamana hai: `/livetiming` 📺"
+                f"{opener} Block todne wale din gaye bhai! Server permanently band ho chuka hai, YouTube live pe dhyan do: `/livetiming` 🚀",
+                f"{opener} Server delete ho gaya fir bhi IP mang rahe ho! Aalu ke YouTube streams pe aao: https://youtube.com/@AALU_CHIPAS 🎮",
+                f"{opener} Minecraft server ko to kabka mukti mil gayi! Ab YouTube gaming ka zamana hai: `/livetiming` 📺",
             ]
-            return random.choice(pool)
+            chosen = random.choice(pool)
+            self.record_reply(chosen, archetype="deadpan_one_liner")
+            return chosen
 
         if context_type == "busy":
             meme = random.choice(self.pick_fresh_memes(category="sad_sarcastic", count=2))
-            return f"⚠️ {opener} Silicon chips me thoda load badh gaya hai ({meme['text']}). Zara 10 second me fir pucho!"
+            chosen = f"⚠️ {opener} Thoda server pe traffic aa gaya ({meme['text']}). 10 second me dubara pucho!"
+            self.record_reply(chosen, archetype="self_aware_ai_drama")
+            return chosen
 
-        # General greeting / fallback
         meme = random.choice(self.pick_fresh_memes(category="funny", count=2))
-        return f"{opener} {meme['text']} Bolo kya baat karni hai, Tillu sun raha hai! 🚀"
+        chosen = f"{opener} {meme['text']} Bolo kya baat karni hai, Tillu sun raha hai! 🚀"
+        self.record_reply(chosen, archetype="observational_roast")
+        return chosen
 
 
 # Global singleton instance

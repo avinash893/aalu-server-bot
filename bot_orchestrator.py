@@ -278,14 +278,22 @@ class BotOrchestrator:
         self,
         channel: discord.TextChannel,
         bot_query: str,
-        command_body: str
+        command_body: Optional[str] = None
     ) -> Tuple[bool, str]:
         """
         Executes or relays a command meant for another bot in the current channel.
         Prefixes the command with the target bot's native prefix if needed.
         """
+        if command_body is None:
+            raw = (bot_query or "").strip()
+            parts = raw.split(None, 1)
+            if len(parts) == 2 and self.get_bot_by_name(parts[0]):
+                bot_query, command_body = parts[0], parts[1]
+            else:
+                command_body = raw
+
         target_bot = self.get_bot_by_name(bot_query)
-        clean_cmd = command_body.strip()
+        clean_cmd = (command_body or "").strip()
 
         if target_bot:
             prefixes = target_bot.get("prefix", ["!"])

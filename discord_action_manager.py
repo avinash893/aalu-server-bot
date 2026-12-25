@@ -36,6 +36,7 @@ Return ONLY valid JSON. No explanation. Possible actions:
 {"action": "delete_category", "category_name": "<name>"}
 {"action": "move_channel_to_category", "channel": "<name>", "category": "<name>"}
 {"action": "group_channels", "category": "<name>", "keywords": ["<keyword1>", "<keyword2>"]}
+{"action": "analyze_bot_need", "need": "<description of what operator/admin needs>", "auto_apply": <true/false>}
 {"action": "add_bot", "bot": "<name or id>"}
 {"action": "lockdown_server"}
 {"action": "unlock_server"}
@@ -329,8 +330,14 @@ KNOWN_BOTS = {
     "yagpdb": ("YAGPDB.xyz", "204255221017214977"),
     "arcane": ("Arcane", "437808476106784770"),
     "tupperbox": ("Tupperbox", "431548175489531905"),
-    "server stats": ("Server Stats", "458276815090384906"),
-    "serverstats": ("Server Stats", "458276815090384906"),
+    "server stats": ("ServerStats", "458276816071950337"),
+    "serverstats": ("ServerStats", "458276816071950337"),
+    "sapphire": ("Sapphire", "678344927997853742"),
+    "wick": ("Wick", "536991182035746816"),
+    "giveawaybot": ("GiveawayBot", "294882584201003009"),
+    "giveaway": ("GiveawayBot", "294882584201003009"),
+    "green-bot": ("Green-Bot", "783708073390112830"),
+    "greenbot": ("Green-Bot", "783708073390112830"),
     "dank memer": ("Dank Memer", "270904126974590976"),
     "dankmemer": ("Dank Memer", "270904126974590976"),
     "mudae": ("Mudae", "432610292342587392"),
@@ -341,6 +348,7 @@ KNOWN_BOTS = {
     "groovy": ("Groovy", "234395307759108106"),
     "apollo": ("Apollo", "475744554910351370"),
     "suggestion": ("SuggestionBot", "493922624467599360"),
+    "suggestionbot": ("SuggestionBot", "493922624467599360"),
 }
 
 CAT_PATTERN = r'(?:cat[oeaiu]+g[oeaiu]+r[yei]+|group)'
@@ -357,7 +365,7 @@ def find_category_fuzzy(guild: discord.Guild, query: str) -> Optional[discord.Ca
     return None
 
 def handle_add_bot_action(guild: discord.Guild, author: discord.Member, query: str) -> Tuple[Optional[discord.Embed], Optional[discord.ui.View], Optional[str]]:
-    """Generate secure 1-click OAuth2 invite link to add any bot to the server (Moderator+ only)."""
+    """Generate secure 1-click OAuth2 invite link or need-analysis to add any bot to the server (Moderator+ only)."""
     clean_q = query.lower().strip()
     clean_q = re.sub(r'^(?:add\s+bot|invite\s+bot|bot)\s*', '', clean_q).strip()
     clean_q = re.sub(r'\s+(?:to|in|into)\s+(?:this\s+)?(?:server|discord).*', '', clean_q).strip()
@@ -368,13 +376,20 @@ def handle_add_bot_action(guild: discord.Guild, author: discord.Member, query: s
 
     if not bot_id:
         for k_alias, (k_name, k_id) in KNOWN_BOTS.items():
-            if clean_q == k_alias or clean_q in k_alias or k_alias in clean_q:
+            if clean_q == k_alias or re.search(rf'\b{re.escape(k_alias)}\b', clean_q):
                 bot_name = k_name
                 bot_id = k_id
                 break
 
     if not bot_id:
-        return None, None, f"🔍 `{query}` known bots directory me nahi mila!\nBolo: `tillu add bot <Application_ID>` ya direct Application ID provide karo (e.g. Carl-bot, MEE6, Dyno, ProBot, Ticket Tool, Disboard, etc.). [Top.gg Directory](https://top.gg) se bhi ID le sakte hain."
+        # Fallback: analyze what capability/type of bot the admin needs instead of failing!
+        from bot_need_analyzer import analyze_operator_bot_need, build_bot_need_embed_and_view
+        installed = [m.name for m in guild.members if m.bot] if guild else []
+        channels = [c.name for c in guild.channels] if guild else []
+        roles = [r.name for r in guild.roles] if guild else []
+        analysis = analyze_operator_bot_need(query, installed, channels, roles)
+        embed, view = build_bot_need_embed_and_view(guild, author, analysis)
+        return embed, view, None
 
     invite_url = f"https://discord.com/oauth2/authorize?client_id={bot_id}&scope=bot%20applications.commands&permissions=8"
 
@@ -1038,7 +1053,33 @@ async def parse_and_execute_discord_action(
         except Exception as e:
             return True, f"⚠️ Unhide channel error: {e}"
 
-    # 14. ADD / INVITE BOT TO SERVER (Moderators & Above)
+    # 14. ANALYZE OPERATOR BOT NEED OR ADD/INVITE BOT TO SERVER (Moderators & Above)
+    bot_need_match = re.search(
+        r'(?:analyze|recommend|suggest|find|need|chahiye|konsa|kaunsa|which|what)\s+.*?\b(?:bot|bots)\b|'
+        r'\bbot\b\s+(?:for|ke\s+liye|needed|chahiye)\s+.+',
+        clean_text
+    )
+    if bot_need_match and not re.search(r'^(?:add|invite)\s+bot\s+\d{17,20}$', clean_text):
+        is_mod = (
+            author.guild_permissions.manage_guild
+            or author.guild_permissions.administrator
+            or guild.owner_id == author.id
+            or any(r.name.lower() in ['mod', 'moderator', 'admin', 'administrator', 'owner', 'staff'] for r in author.roles)
+        )
+        if not is_mod:
+            return True, "🚫 **Permission Denied!** Sirf Server Owner, Admins aur Moderators hi bots analyze/add kar sakte hain!"
+        from bot_need_analyzer import analyze_operator_bot_need, apply_bot_blueprint_to_guild, build_bot_need_embed_and_view
+        installed = [m.name for m in guild.members if m.bot]
+        channels = [c.name for c in guild.channels]
+        roles = [r.name for r in guild.roles]
+        analysis = analyze_operator_bot_need(text, installed, channels, roles)
+        prov_summary = ""
+        if any(w in clean_text for w in ["add", "setup", "provision", "create", "install", "lagao", "laga do"]):
+            _, prov_summary = await apply_bot_blueprint_to_guild(guild, analysis, author)
+        embed, view = build_bot_need_embed_and_view(guild, author, analysis, provisioned_summary=prov_summary)
+        await message.channel.send(embed=embed, view=view)
+        return True, None
+
     # e.g., "tillu add bot Carl-bot", "invite bot 235148963503957990", "add bot mee6"
     add_bot_match = re.search(r'(?:add|invite)\s+bot\s+(.+)', clean_text)
     if add_bot_match:
@@ -1585,6 +1626,28 @@ async def parse_and_execute_discord_action(
         kws = ai_result.get("keywords", [cat_name])
         success, msg = await group_channels_into_category(guild, cat_name, kws, author)
         return True, msg
+
+    elif ai_action == "analyze_bot_need":
+        is_mod = (
+            author.guild_permissions.manage_guild
+            or author.guild_permissions.administrator
+            or guild.owner_id == author.id
+            or any(r.name.lower() in ['mod', 'moderator', 'admin', 'administrator', 'owner', 'staff'] for r in author.roles)
+        )
+        if not is_mod:
+            return True, "🚫 **Permission Denied!** Sirf Server Owner, Administrators aur Moderators hi bots analyze/add kar sakte hain!"
+        from bot_need_analyzer import analyze_operator_bot_need, apply_bot_blueprint_to_guild, build_bot_need_embed_and_view
+        need_desc = ai_result.get("need") or text
+        installed = [m.name for m in guild.members if m.bot]
+        channels = [c.name for c in guild.channels]
+        roles = [r.name for r in guild.roles]
+        analysis = analyze_operator_bot_need(need_desc, installed, channels, roles)
+        prov_summary = ""
+        if ai_result.get("auto_apply"):
+            _, prov_summary = await apply_bot_blueprint_to_guild(guild, analysis, author)
+        embed, view = build_bot_need_embed_and_view(guild, author, analysis, provisioned_summary=prov_summary)
+        await message.channel.send(embed=embed, view=view)
+        return True, None
 
     elif ai_action == "add_bot":
         bot_q = ai_result.get("bot", "")

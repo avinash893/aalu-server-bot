@@ -120,7 +120,22 @@ def classify_intent(
             reasoning="Pattern matches query about stream schedule or live broadcast timing."
         )
 
-    # 2. INTER-BOT DELEGATION DETECTION
+    # 2. INTER-BOT DELEGATION & BOT NEED ANALYSIS DETECTION
+    bot_need_patterns = [
+        r'\b(?:analyze|find|suggest|recommend|check|need|chahiye|konsa\s+bot|kaunsa\s+bot|which\s+bot|type\s+of\s+bot)\b.*\b(?:bot|bots)\b',
+        r'\b(?:bot|bots)\b.*\b(?:for|ke\s+liye|need|chahiye|operator|admin|moderation|ticket|music|raid|scrim|stats|giveaway|welcome|level)\b',
+    ]
+    if any(re.search(pat, q_lower) for pat in bot_need_patterns) and not any(
+        d in q_lower for d in ["meme", "who is tillu", "roast"]
+    ):
+        return ClassificationResult(
+            system=TargetSystem.INTER_BOT,
+            action="analyze_bot_need",
+            confidence=0.94,
+            reasoning="Admin/operator asking Tillu to analyze required bot type and add/setup it in Discord.",
+            parameters={"need": q_clean},
+        )
+
     for bot_name in known_bots:
         if bot_name in q_lower and bot_name != "tillu":
             pattern = rf'\b(?:tell|ask|use|run|command)\s+{re.escape(bot_name)}\s+(?:to\s+)?(.+)'
