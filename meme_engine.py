@@ -318,6 +318,7 @@ class MemeEngine:
         self.recent_replies: deque = deque(maxlen=35)
         self.recent_archetypes: deque = deque(maxlen=12)
         self.recent_phrases: deque = deque(maxlen=25)
+        self.disliked_phrases: deque = deque(maxlen=40)
         self.learned_jokes: List[Dict[str, Any]] = []
         self.archetype_scores: Dict[str, float] = {k: 1.0 for k in COMEDY_ARCHETYPES}
         self.message_metadata: Dict[str, Dict[str, Any]] = {}  # discord_msg_id -> {archetype, reply, meme_ids, rated}
@@ -338,6 +339,7 @@ class MemeEngine:
                 self.recent_replies = deque(data.get("recent_replies", []), maxlen=35)
                 self.recent_archetypes = deque(data.get("recent_archetypes", []), maxlen=12)
                 self.recent_phrases = deque(data.get("recent_phrases", []), maxlen=25)
+                self.disliked_phrases = deque(data.get("disliked_phrases", []), maxlen=40)
                 self.learned_jokes = data.get("learned_jokes", [])
                 saved_scores = data.get("archetype_scores", {})
                 for k in COMEDY_ARCHETYPES:
@@ -356,6 +358,7 @@ class MemeEngine:
                 "recent_replies": list(self.recent_replies),
                 "recent_archetypes": list(self.recent_archetypes),
                 "recent_phrases": list(self.recent_phrases),
+                "disliked_phrases": list(self.disliked_phrases),
                 "learned_jokes": self.learned_jokes[-120:],
                 "archetype_scores": self.archetype_scores,
                 "repeats_blocked_count": self.repeats_blocked_count,
@@ -545,7 +548,7 @@ class MemeEngine:
 
         with self.lock:
             recent_snap = list(self.recent_replies)[-15:]
-            recent_ph = list(self.recent_phrases)[-15:]
+            recent_ph = list(self.recent_phrases)[-15:] + list(self.disliked_phrases)
 
         for rp in recent_ph:
             if len(rp) >= 12 and rp in low:
@@ -651,6 +654,53 @@ class MemeEngine:
             self.learned_jokes.append(entry)
         self.save_state(sync_github=True)
         return True, f"Learned new {style} line from {author}!"
+
+    def record_text_critique(
+        self,
+        critique_text: str,
+        message_id: Optional[int] = None,
+        disliked_reply: str = "",
+    ) -> Dict[str, Any]:
+        """
+        Learns from a user's written negative review / critique in chat:
+        - Cools down the comedy archetype used on that message (or latest reply)
+        - Blocks key phrasing from the disliked reply permanently in disliked_phrases
+        - Shifts weight away from canned pop-culture memes when complaints mention repetition
+        """
+        low_crit = (critique_text or "").lower()
+        target_reply = (disliked_reply or "").strip()
+        target_arch = None
+
+        with self.lock:
+            meta = self.message_metadata.get(str(message_id)) if message_id else None
+            if meta:
+                target_arch = meta.get("archetype")
+                if not target_reply:
+                    target_reply = meta.get("reply", "")
+            if not target_arch:
+                target_arch = self.recent_archetypes[-1] if self.recent_archetypes else "pop_culture_remix"
+            if not target_reply and self.recent_replies:
+                target_reply = self.recent_replies[-1]
+
+            if target_arch in self.archetype_scores:
+                self.archetype_scores[target_arch] = round(max(0.25, self.archetype_scores[target_arch] - 0.25), 3)
+
+            if any(w in low_crit for w in ["repeat", "same", "ek hi", "bar bar", "baar baar", "purana", "boring", "cringe"]):
+                if "pop_culture_remix" in self.archetype_scores:
+                    self.archetype_scores["pop_culture_remix"] = round(max(0.25, self.archetype_scores["pop_culture_remix"] - 0.30), 3)
+                for fresh_arch in ("observational_roast", "deadpan_one_liner", "desi_metaphor"):
+                    if fresh_arch in self.archetype_scores:
+                        self.archetype_scores[fresh_arch] = round(min(3.5, self.archetype_scores[fresh_arch] + 0.15), 3)
+
+            if target_reply:
+                tokens = _tokenize(target_reply)
+                if len(tokens) >= 4:
+                    self.disliked_phrases.append(" ".join(tokens[:5]))
+                if len(tokens) >= 8:
+                    self.disliked_phrases.append(" ".join(tokens[-5:]))
+
+        self.save_state()
+        return {"cooled_archetype": target_arch, "blocked_reply": target_reply[:120]}
 
     def record_reaction_feedback(self, message_id: int, is_positive: bool = True) -> Optional[str]:
         """Learns from emoji reactions on Tillu replies: boosts winning styles, cools repetitive ones."""

@@ -340,6 +340,23 @@ STRICT ANTI-REPETITION & ADAPTIVE COMEDY:
 """
 
 
+NEGATIVE_REVIEW_PATTERNS = [
+    r'\b(?:bad\s+reply|bad\s+answer|wrong\s+answer|not\s+funny|unfunny|so\s+cringe|too\s+repetitive|stop\s+repeating|same\s+(?:joke|meme|reply|line|verse)|makes?\s+no\s+sense|didn\'t\s+make\s+sense|useless\s+bot|trash\s+bot)\b',
+    r'\b(?:ek\s+hi\s+(?:joke|meme|baat|line|verse)|bar\s*bar\s+wahi|baar\s*baar\s+wahi|wahi\s+purana|bakwas\s+(?:reply|jawab|joke|bot)|galat\s+(?:bola|jawab)|maza\s+nahi\s+aaya|pakau|bekar\s+(?:reply|bot))\b',
+    r'\b(?:why\s+(?:do\s+you|are\s+you)\s+repeat|always\s+say(?:ing)?\s+(?:the\s+)?same)\b',
+]
+
+
+def detect_negative_review(text: str, is_reply_to_bot: bool, is_addressed_to_tillu: bool) -> bool:
+    """Detect genuine negative user critiques/reviews directed at Tillu (without flagging normal roast requests)."""
+    if not text or not (is_reply_to_bot or is_addressed_to_tillu):
+        return False
+    low = text.lower().strip()
+    if any(w in low for w in ["roast ", "roastme", "!meme", "/meme", "meme bana", "tell me a joke", "add bot", "botneed"]):
+        return False
+    return any(re.search(pat, low, re.IGNORECASE) for pat in NEGATIVE_REVIEW_PATTERNS)
+
+
 def sanitize_discord_reply(text: str) -> str:
     """Ensure internal routing tokens, <think> traces, and blank replies never leak into Discord."""
     if not text:
@@ -3576,6 +3593,37 @@ async def on_message(message: discord.Message):
     query = re.sub(r'^(hey\s+|yo\s+|hello\s+|hi\s+|arre\s+)?(mr\s*tillu|tillu)[\s,:]*', '', query, flags=re.IGNORECASE).strip()
     if not query:
         query = content
+
+    # ── CHECK NEGATIVE REVIEW / CRITIQUE DIRECTED AT TILLU ───────────────────
+    if detect_negative_review(content, is_reply_to_bot, is_addressed_to_tillu):
+        ref_msg_id = None
+        disliked_txt = ""
+        if is_reply_to_bot and message.reference and message.reference.resolved and isinstance(message.reference.resolved, discord.Message):
+            ref_msg_id = message.reference.resolved.id
+            disliked_txt = message.reference.resolved.clean_content or message.reference.resolved.content or ""
+
+        critique_res = meme_engine.record_text_critique(content, message_id=ref_msg_id, disliked_reply=disliked_txt)
+        telemetry.log_task(
+            query=content[:250],
+            user_name=str(author),
+            user_id=author.id,
+            channel_name=getattr(message.channel, "name", "direct"),
+            channel_id=getattr(message.channel, "id", 0),
+            classified_system=TargetSystem.GENERAL_CHAT.value,
+            action_taken="negative_user_review",
+            success=False,
+            error_message=f"User critique ({critique_res.get('cooled_archetype')}): {content[:120]}",
+        )
+        fresh_arch, _ = meme_engine.pick_comedy_archetype(content, exclude=[critique_res.get("cooled_archetype", "")])
+        opener = meme_engine.get_fresh_opener()
+        ack = (
+            f"🙏 {opener} feedback noted — maine `{critique_res.get('cooled_archetype')}` style aur woh line mute kar di hai, "
+            f"next se `{fresh_arch}` vibe me bilkul fresh reply dunga!"
+        )
+        if is_privileged_user(author, message.guild):
+            ack += " *(Audit log me bhi note kar liya hai Boss!)*"
+        await message.reply(ack, mention_author=False)
+        return
 
     # ── SELF-UPDATE COMMAND (Owner & Admin only) ──────────────────────────────
     clean_q = query.lower().strip()

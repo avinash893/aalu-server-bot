@@ -192,6 +192,21 @@ class TestSelfAuditAndPromptCleanup(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(res.get("auto_learned_improvement"), "**")
             self.assertEqual(res.get("auto_learned_improvement"), "")
 
+    def test_negative_review_detector_and_critique_cooldown(self):
+        from bot import detect_negative_review
+        self.assertTrue(detect_negative_review("same meme again stop repeating", is_reply_to_bot=True, is_addressed_to_tillu=True))
+        self.assertTrue(detect_negative_review("tillu bakwas reply tha", is_reply_to_bot=False, is_addressed_to_tillu=True))
+        self.assertFalse(detect_negative_review("tillu roast me", is_reply_to_bot=False, is_addressed_to_tillu=True))
+
+        with tempfile.TemporaryDirectory() as td:
+            me = MemeEngine(state_path=os.path.join(td, "lc.json"))
+            me.record_reply("Purana boring line jo sabko pakata hai!", archetype="pop_culture_remix", message_id=555)
+            before = me.archetype_scores["pop_culture_remix"]
+            me.record_text_critique("stop repeating same joke", message_id=555)
+            self.assertLess(me.archetype_scores["pop_culture_remix"], before)
+            blocked, _ = me.is_repetitive_reply("Purana boring line jo aaj bhi chal raha hai!")
+            self.assertTrue(blocked)
+
 
 if __name__ == "__main__":
     unittest.main()
